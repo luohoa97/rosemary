@@ -41,6 +41,15 @@ pub fn warp(window: Window, x: f32, y: f32) -> Option<(f32, f32)> {
     if crate::hosted_pointer::absorbs_warp(window, (x, y)) {
         return None;
     }
+    // A hosted window never warps through SDL's own pointer, whatever the
+    // capture state says: that momentary lock lands on the surface GDK's pointer
+    // has just locked, and a compositor answers two constraints from one seat
+    // on one surface by closing the whole connection (sway sends
+    // already_constrained as a fatal protocol error, which took the window
+    // down the moment Roblox disassociated the cursor on joining a game).
+    if crate::hosted_pointer::hosts(window) {
+        return None;
+    }
     let (_, surface) = video::wayland_surface(window)?;
     if !inside(window, (x, y)) {
         return None;
