@@ -4,18 +4,43 @@ use std::sync::OnceLock;
 
 use objc::object::Id;
 
-use crate::compositor::{Composition, Compositor};
+use crate::compositor::{Command, Composition, Compositor, Event, Frame, SurfaceId};
+use crate::dialog::Dialogs;
 use crate::gtk::{self, Api, Ptr};
 
 pub struct Engine {
     pub api: &'static Api,
     /// Where GTK's windows are shown: every view's pictures and input go
-    /// through it.
-    pub compositor: Compositor,
+    /// through it. `None` when web views are dialogs over a host window, which
+    /// GTK shows on the user's own display, so there is nothing to composite.
+    compositor: Option<Compositor>,
+    /// The host window web views are dialogs over, when there is one.
+    pub dialogs: Option<Dialogs>,
     /// The `WebKitNetworkSession` every view shares, as every `WKWebView` with
     /// the default data store shares one cookie jar.
     pub session: usize,
     thread: u32,
+}
+
+impl Engine {
+    /// Send the compositor a command. A view with no private window never has
+    /// a surface to name, so with no compositor there is nothing to say.
+    pub fn send(&self, command: Command) {
+        if let Some(compositor) = &self.compositor {
+            compositor.send(command);
+        }
+    }
+
+    pub fn take_frame(&self, surface: SurfaceId) -> Option<Frame> {
+        self.compositor.as_ref()?.take_frame(surface)
+    }
+
+    pub fn take_events(&self) -> Vec<Event> {
+        self.compositor
+            .as_ref()
+            .map(Compositor::take_events)
+            .unwrap_or_default()
+    }
 }
 
 static ENGINE: OnceLock<Result<Engine, String>> = OnceLock::new();
@@ -59,6 +84,53 @@ fn start() -> Result<Engine, String> {
         );
     }
     let api = gtk::api()?;
+    // Dialogs over a host window, or the private compositor. Asked once, here:
+    // GTK is initialised by whichever it is, and cannot be initialised again
+    // on another display.
+    let dialogs = Dialogs::choose()?;
+    let compositor = match dialogs {
+        Some(_) => {
+            // GTK is up already, on the host's display, for the host window:
+            // `gtk_init_check` would not move it and `gdk_set_allowed_backends`
+            // is too late, so neither the private compositor nor the
+            // `WAYLAND_DISPLAY` swap below applies. Nor does `GDK_DISABLE`:
+            // it is read at `gtk_init` and the host window's renderer is the
+            // host's own choice. A dialog's page is drawn by whatever renderer
+            // the host window uses, and WebKit's dma-buf path with it.
+            // `gtk_disable_setlocale` was called by the host before its
+            // `gtk_init`, and now would only warn. The program name is the
+            // host's too: it gives the window its app id, and
+            // `g_set_prgname` here would replace it.
+            None
+        }
+        None => Some(start_private_display(api)?),
+    };
+    let identifier = foundation::bundle::main()
+        .and_then(|bundle| bundle.identifier())
+        .unwrap_or("rosemary")
+        .to_string();
+    let home = foundation::host_home_directory();
+    let data = home.join("Library/WebKit").join(&identifier);
+    let cache = home.join("Library/Caches").join(&identifier).join("WebKit");
+    let data = gtk::c_string(&data.to_string_lossy());
+    let cache = gtk::c_string(&cache.to_string_lossy());
+    // SAFETY: two NUL-terminated paths, which the session copies.
+    let session = unsafe { (api.webkit_network_session_new)(data.as_ptr(), cache.as_ptr()) };
+    if session.is_null() {
+        return Err("WebKitGTK made no network session".to_string());
+    }
+    appkit::event::add_pump_hook(pump);
+    Ok(Engine {
+        api,
+        compositor,
+        dialogs,
+        session: session as usize,
+        thread: darwin::pthread::id(),
+    })
+}
+
+/// Start the private compositor and open GTK on it.
+fn start_private_display(api: &'static Api) -> Result<Compositor, String> {
     let mode = std::env::var("ROSEMARY_WEBKIT_GPU").unwrap_or("gtk".into());
     let composition = match mode.as_str() {
         "0" => Composition::Cpu,
@@ -111,27 +183,7 @@ fn start() -> Result<Engine, String> {
         unsafe { (api.gdk_display_manager_get_default_display)((api.gdk_display_manager_get)()) };
     // SAFETY: the display GTK now runs on.
     unsafe { gtk::make_windows_transparent(api, display) };
-    let identifier = foundation::bundle::main()
-        .and_then(|bundle| bundle.identifier())
-        .unwrap_or("rosemary")
-        .to_string();
-    let home = foundation::host_home_directory();
-    let data = home.join("Library/WebKit").join(&identifier);
-    let cache = home.join("Library/Caches").join(&identifier).join("WebKit");
-    let data = gtk::c_string(&data.to_string_lossy());
-    let cache = gtk::c_string(&cache.to_string_lossy());
-    // SAFETY: two NUL-terminated paths, which the session copies.
-    let session = unsafe { (api.webkit_network_session_new)(data.as_ptr(), cache.as_ptr()) };
-    if session.is_null() {
-        return Err("WebKitGTK made no network session".to_string());
-    }
-    appkit::event::add_pump_hook(pump);
-    Ok(Engine {
-        api,
-        compositor,
-        session: session as usize,
-        thread: darwin::pthread::id(),
-    })
+    Ok(compositor)
 }
 
 /// The app ID of the Flatpak sandbox this process runs in, if it runs in one.
@@ -222,12 +274,18 @@ fn pump() {
         return;
     };
     let pool = objc::arc::pool_push();
-    // Bounded, as `drain_main` is: a context that always has work would
-    // otherwise keep the run loop from ever getting back to input and drawing.
-    for _ in 0..64 {
-        // SAFETY: the default context, iterated on the thread GTK runs on.
-        if unsafe { (engine.api.g_main_context_iteration)(std::ptr::null_mut(), 0) } == 0 {
-            break;
+    // With dialogs the default context is the host window's too, and the
+    // host's own pump hook iterates it, registered before this one: iterating
+    // it twice a turn would only spend the bound on the same work.
+    if engine.dialogs.is_none() {
+        // Bounded, as `drain_main` is: a context that always has work would
+        // otherwise keep the run loop from ever getting back to input and
+        // drawing.
+        for _ in 0..64 {
+            // SAFETY: the default context, iterated on the thread GTK runs on.
+            if unsafe { (engine.api.g_main_context_iteration)(std::ptr::null_mut(), 0) } == 0 {
+                break;
+            }
         }
     }
     let work = DEFERRED.with(|deferred| std::mem::take(&mut *deferred.borrow_mut()));

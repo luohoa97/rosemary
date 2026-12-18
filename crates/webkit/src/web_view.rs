@@ -1123,7 +1123,7 @@ fn focus(engine: &Engine, surface: u32, focused: bool) {
             }
         );
     }
-    engine.compositor.send(Command::Focus {
+    engine.send(Command::Focus {
         surface: focused.then_some(surface),
     });
 }
@@ -1173,7 +1173,9 @@ unsafe extern "C" fn init_with_frame_configuration(
     if let Some(engine) = engine::get() {
         // SAFETY: a configuration, made or retained above.
         gtk = unsafe { make_gtk_view(engine, configuration, id) };
-        if !gtk.is_null() {
+        // A dialog's window is made when the view is first on screen: see
+        // `dialog_tick`.
+        if !gtk.is_null() && engine.dialogs.is_none() {
             window = make_window(
                 engine,
                 gtk,
@@ -1280,7 +1282,7 @@ fn forget(object: Id) {
         engine::unref(api, view.gtk);
         if view.surface != 0 {
             focus(engine, view.surface, false);
-            engine.compositor.send(Command::Forget {
+            engine.send(Command::Forget {
                 surface: view.surface,
             });
         }
@@ -1354,7 +1356,7 @@ pub fn tick(engine: &Engine) {
                 changed
             }) == Some(true)
         {
-            engine.compositor.send(Command::Configure {
+            engine.send(Command::Configure {
                 surface,
                 width: configured.width,
                 height: configured.height,
@@ -1370,7 +1372,7 @@ pub fn tick(engine: &Engine) {
         if !shown || frame.is_none() {
             continue;
         }
-        if let Some(picture) = engine.compositor.take_frame(surface) {
+        if let Some(picture) = engine.take_frame(surface) {
             if engine::tracing() {
                 let kind = match picture.picture {
                     appkit::backing::Picture::Pixels(_) => "pixel",
@@ -1391,7 +1393,7 @@ pub fn tick(engine: &Engine) {
             );
         }
     }
-    for event in engine.compositor.take_events() {
+    for event in engine.take_events() {
         match event {
             Event::Cursor { surface, name } => set_cursor(surface, name),
             Event::Selection { entries } => clipboard::copied(entries),
@@ -1880,7 +1882,7 @@ fn surface_of(receiver: Id) -> Option<(&'static Engine, u32)> {
 fn pointer_to(receiver: Id, event: Id) -> Option<&'static Engine> {
     let (engine, surface) = surface_of(receiver)?;
     let (x, y) = page_point(receiver, event)?;
-    engine.compositor.send(Command::Pointer { surface, x, y });
+    engine.send(Command::Pointer { surface, x, y });
     Some(engine)
 }
 
@@ -1907,7 +1909,7 @@ fn mouse(receiver: Id, event: Id, pressed: bool, button: usize) {
         );
     }
     if let Some(engine) = pointer_to(receiver, event) {
-        engine.compositor.send(Command::Button {
+        engine.send(Command::Button {
             button: BUTTONS[button],
             pressed,
         });
@@ -1972,7 +1974,7 @@ unsafe extern "C" fn scroll_wheel(receiver: Id, _sel: Sel, event: Id) {
             steps: Some(((-dx * 120.0).round() as i32, (-dy * 120.0).round() as i32)),
         },
     };
-    engine.compositor.send(command);
+    engine.send(command);
 }
 
 /// Bring the keyboard's modifiers into line with the event's, so a key is
@@ -1985,7 +1987,7 @@ fn sync_modifiers(engine: &Engine, receiver: Id, event: Id) {
         std::mem::replace(&mut v.modifier_flags, flags)
     });
     for (key, pressed) in keys::modifier_changes(before.unwrap_or_default(), flags) {
-        engine.compositor.send(Command::Key { key, pressed });
+        engine.send(Command::Key { key, pressed });
     }
 }
 
@@ -2019,7 +2021,7 @@ fn key(receiver: Id, event: Id, pressed: bool) {
             if pressed { "down" } else { "up" }
         );
     }
-    engine.compositor.send(Command::Key { key, pressed });
+    engine.send(Command::Key { key, pressed });
 }
 
 unsafe extern "C" fn key_down(receiver: Id, _sel: Sel, event: Id) {

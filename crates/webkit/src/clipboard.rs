@@ -43,7 +43,7 @@ pub fn offer(engine: &Engine) {
         entries.push((HTML_TYPE.to_string(), html));
     }
     if !entries.is_empty() {
-        engine.compositor.send(Command::Offer { entries });
+        engine.send(Command::Offer { entries });
     }
 }
 
