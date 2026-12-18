@@ -10,9 +10,11 @@ use objc::object::Id;
 use objc::sel::Sel;
 
 use crate::compositor::{Command, Event, Monitor};
+use crate::dialog::{self, Dialogs, Shown, Stacking, Step};
 use crate::engine::{self, Block, Engine, HostBlock};
 use crate::gtk::{self, Ptr};
-use crate::{clipboard, configuration, keys, send};
+use crate::host::Parent;
+use crate::{clipboard, configuration, keys, policy, send};
 
 /// What WebKit on macOS sends; with Studio's application name appended, as
 /// `applicationNameForUserAgent` appends it. Sites choose their Mac layout, and
@@ -32,6 +34,11 @@ struct View {
     window: usize,
     /// The window's `wl_surface`, by which the compositor names it.
     surface: u32,
+    /// The dialog showing the view over the host window, while it is up.
+    dialog: Option<Shown>,
+    /// The user closed the dialog, or the page closed itself: it is not shown
+    /// again until the guest takes the view off screen.
+    dismissed: bool,
     /// Retained.
     configuration: usize,
     /// Weak, as WebKit's delegates are: a delegate that goes away while a
@@ -596,6 +603,32 @@ unsafe extern "C" fn decide_policy(gtk: Ptr, decision: Ptr, kind: c_int, data: P
             if engine::tracing() {
                 eprintln!("rosemary: webkit: navigation to {url}");
             }
+            if engine.dialogs.is_some() {
+                let new_window = kind == gtk::POLICY_DECISION_NEW_WINDOW_ACTION;
+                // SAFETY: the view the signal is about.
+                let page = unsafe { gtk::text((api.webkit_web_view_get_uri)(gtk)) };
+                let allowed = match new_window {
+                    true => policy::popup_allowed(&page, &url),
+                    false => policy::evaluate(&url).allowed,
+                };
+                if !allowed {
+                    let verdict = policy::evaluate(&url);
+                    eprintln!(
+                        "rosemary: webkit: blocked {} to scheme {} host {} path {}",
+                        if new_window {
+                            "opening a new window"
+                        } else {
+                            "navigation"
+                        },
+                        verdict.scheme,
+                        verdict.host,
+                        policy::loggable_path(&url),
+                    );
+                    // SAFETY: the decision the signal carries, decided once.
+                    unsafe { (api.webkit_policy_decision_ignore)(decision) };
+                    return 1;
+                }
+            }
             if !engine::responds(view.navigation, SELECTOR) {
                 return 0;
             }
@@ -695,7 +728,10 @@ unsafe extern "C" fn load_changed(gtk: Ptr, event: c_int, data: Ptr) {
     }
     match event {
         gtk::LOAD_STARTED => notify(&view, id, "webView:didStartProvisionalNavigation:"),
-        gtk::LOAD_COMMITTED => notify(&view, id, "webView:didCommitNavigation:"),
+        gtk::LOAD_COMMITTED => {
+            retitle(id, gtk);
+            notify(&view, id, "webView:didCommitNavigation:");
+        }
         gtk::LOAD_FINISHED => {
             notify(&view, id, "webView:didFinishNavigation:");
             finish_navigation(id);
@@ -1050,6 +1086,11 @@ unsafe fn make_gtk_view(engine: &Engine, configuration: Id, id: usize) -> Ptr {
         id,
     );
     connect(engine, gtk, c"create", create as *const (), id);
+    if engine.dialogs.is_some() {
+        // `window.close()`, which a view in a window of its own has no
+        // window to act on.
+        connect(engine, gtk, c"close", page_closed as *const (), id);
+    }
     gtk
 }
 
@@ -1087,6 +1128,204 @@ fn make_window(engine: &Engine, gtk: Ptr, width: c_int, height: c_int) -> Option
         let id = (api.wl_proxy_get_id)(proxy);
         (api.gtk_window_present)(window);
         Some((window, id))
+    }
+}
+
+thread_local! {
+    static STACK: RefCell<Stacking> = RefCell::new(Stacking::default());
+}
+
+/// Show `gtk` in a dialog over the host window, or take the dialog down, as
+/// whether the guest's view is on screen says. `points` is the view's size.
+fn dialog_tick(
+    engine: &Engine,
+    dialogs: &Dialogs,
+    id: usize,
+    gtk: Ptr,
+    wanted: bool,
+    points: Option<(f64, f64)>,
+) {
+    let step = with_view(id, |v| {
+        dialog::step(wanted, v.dialog.is_some(), &mut v.dismissed)
+    });
+    match step {
+        Some(Step::Present) => present_dialog(engine, dialogs, id, gtk, dialog::size_for(points)),
+        Some(Step::Close) => {
+            if let Some(shown) = with_view(id, |v| v.dialog.take()).flatten() {
+                release_dialog(engine, id, shown);
+            }
+        }
+        Some(Step::Nothing) | None => {}
+    }
+}
+
+fn present_dialog(engine: &Engine, dialogs: &Dialogs, id: usize, gtk: Ptr, size: (c_int, c_int)) {
+    let Parent::Window(parent) = (dialogs.host.parent)() else {
+        return;
+    };
+    let (api, adw) = (engine.api, dialogs.adw);
+    // SAFETY: a live view.
+    if !unsafe { (adw.gtk_widget_get_parent)(gtk) }.is_null() {
+        // The last dialog is still animating away with the view in it: a
+        // widget has one parent. Tried again next turn.
+        return;
+    }
+    // SAFETY: GTK is on this thread (`Parent::Window` says so); every object
+    // made here is owned by the one that holds it, as in Cordial's own web
+    // window, and the two this keeps are referenced for it.
+    let shown = unsafe {
+        let dialog = (adw.adw_dialog_new)();
+        if dialog.is_null() {
+            return;
+        }
+        // Floating until sunk, and the host window's reference alone would
+        // leave this holding a dead pointer when the user closes it.
+        (api.g_object_ref_sink)(dialog);
+        let uri = gtk::text((api.webkit_web_view_get_uri)(gtk));
+        let title = gtk::c_string(&policy::title_for(&uri));
+        let heading = (adw.adw_window_title_new)(title.as_ptr(), c"".as_ptr());
+        (api.g_object_ref)(heading);
+        let header = (adw.adw_header_bar_new)();
+        (adw.adw_header_bar_set_title_widget)(header, heading);
+        let toolbar = (adw.adw_toolbar_view_new)();
+        (adw.adw_toolbar_view_add_top_bar)(toolbar, header);
+        (adw.gtk_widget_set_hexpand)(gtk, 1);
+        (adw.gtk_widget_set_vexpand)(gtk, 1);
+        (adw.adw_toolbar_view_set_content)(toolbar, gtk);
+        (adw.adw_dialog_set_child)(dialog, toolbar);
+        (adw.adw_dialog_set_title)(dialog, title.as_ptr());
+        (adw.adw_dialog_set_content_width)(dialog, size.0);
+        (adw.adw_dialog_set_content_height)(dialog, size.1);
+        connect(engine, dialog, c"closed", dialog_closed as *const (), id);
+        Shown {
+            dialog: dialog as usize,
+            title: heading as usize,
+        }
+    };
+    if with_view(id, |v| v.dialog = Some(shown)).is_none() {
+        release_dialog(engine, id, shown);
+        return;
+    }
+    // SAFETY: the dialog just made and the host's widget.
+    unsafe {
+        (adw.adw_dialog_present)(shown.dialog as Ptr, parent);
+        (api.gtk_widget_grab_focus)(gtk);
+    }
+    if engine::tracing() {
+        eprintln!("rosemary: webkit: view {id}: dialog presented");
+    }
+    if let Some(open) = STACK.with(|stack| stack.borrow_mut().opened()) {
+        (dialogs.host.dialogs_open)(open);
+    }
+}
+
+/// Close a dialog this side decided to close, and let go of it. The `closed`
+/// handler is taken off first: it is for the user's closing, and would tell
+/// the guest about this one.
+fn release_dialog(engine: &Engine, id: usize, shown: Shown) {
+    let (Some(dialogs), api) = (&engine.dialogs, engine.api) else {
+        return;
+    };
+    // SAFETY: the dialog and title this view held references to; GTK is on
+    // this thread. `G_SIGNAL_MATCH_DATA` is 16.
+    unsafe {
+        (api.g_signal_handlers_disconnect_matched)(
+            shown.dialog as Ptr,
+            16,
+            0,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            id as Ptr,
+        );
+        (dialogs.adw.adw_dialog_force_close)(shown.dialog as Ptr);
+    }
+    drop_dialog(engine, shown);
+}
+
+/// Let go of a dialog that is closed, and tell the host if it was the last.
+fn drop_dialog(engine: &Engine, shown: Shown) {
+    engine::unref(engine.api, shown.title);
+    engine::unref(engine.api, shown.dialog);
+    if let (Some(dialogs), Some(open)) = (
+        &engine.dialogs,
+        STACK.with(|stack| stack.borrow_mut().closed()),
+    ) {
+        (dialogs.host.dialogs_open)(open);
+    }
+}
+
+/// The user closed the dialog, or the host window it was over went away.
+/// Runs inside the host's main-context iteration, where the guest must not be
+/// called: that is deferred to the pump.
+unsafe extern "C" fn dialog_closed(_dialog: Ptr, data: Ptr) {
+    let id = data as usize;
+    let Some(shown) = with_view(id, |v| {
+        v.dismissed = true;
+        v.dialog.take()
+    })
+    .flatten() else {
+        return;
+    };
+    engine::defer(move || {
+        if let Some(engine) = engine::get() {
+            drop_dialog(engine, shown);
+        }
+        did_close(id);
+    });
+}
+
+/// `window.close()` in the page: the same as the user closing its dialog, and
+/// the guest is told whether or not the dialog was up.
+unsafe extern "C" fn page_closed(_gtk: Ptr, data: Ptr) {
+    let id = data as usize;
+    let Some(shown) = with_view(id, |v| {
+        v.dismissed = true;
+        v.dialog.take()
+    }) else {
+        return;
+    };
+    engine::defer(move || {
+        if let (Some(engine), Some(shown)) = (engine::get(), shown) {
+            release_dialog(engine, id, shown);
+        }
+        did_close(id);
+    });
+}
+
+/// Tell the guest the web view closed: `-webViewDidClose:` on its UI
+/// delegate, which is what WebKit sends for `window.close()`. A guest with no
+/// such method is not told anything, and the view stays closed until it is
+/// taken off screen and shown again.
+fn did_close(id: usize) {
+    let Some(view) = delegates(id) else {
+        return;
+    };
+    const SELECTOR: &str = "webViewDidClose:";
+    if engine::responds(view.ui, SELECTOR) {
+        // SAFETY: the delegate answers the selector, `void (id, SEL, id)`.
+        unsafe { send!(view.ui, "webViewDidClose:", view.object => Id; ()) };
+    }
+}
+
+/// The dialog says whose page this is, from the address the page committed.
+fn retitle(id: usize, gtk: Ptr) {
+    let Some(engine) = engine::get().filter(|engine| engine.dialogs.is_some()) else {
+        return;
+    };
+    let Some(shown) = with_view(id, |v| v.dialog).flatten() else {
+        return;
+    };
+    let Some(dialogs) = &engine.dialogs else {
+        return;
+    };
+    // SAFETY: the view the signal is about, and the title widget this view
+    // holds a reference to.
+    unsafe {
+        let uri = gtk::text((engine.api.webkit_web_view_get_uri)(gtk));
+        let title = gtk::c_string(&policy::title_for(&uri));
+        (dialogs.adw.adw_window_title_set_title)(shown.title as Ptr, title.as_ptr());
+        (dialogs.adw.adw_dialog_set_title)(shown.dialog as Ptr, title.as_ptr());
     }
 }
 
@@ -1197,6 +1436,8 @@ unsafe extern "C" fn init_with_frame_configuration(
             gtk: gtk as usize,
             window: window as usize,
             surface,
+            dialog: None,
+            dismissed: false,
             configuration: configuration as usize,
             navigation_delegate: Weak::new(),
             ui_delegate: Weak::new(),
@@ -1261,6 +1502,10 @@ fn forget(object: Id) {
         && let Some(engine) = engine::get()
     {
         let api = engine.api;
+        if let Some(shown) = view.dialog {
+            // Before the web view's last reference goes: the dialog holds it.
+            release_dialog(engine, view.id, shown);
+        }
         // SAFETY: the view's own widget; handlers keyed by its id are removed
         // before the last reference goes, so none can run for a dead view.
         unsafe {
@@ -1322,6 +1567,22 @@ pub fn tick(engine: &Engine) {
         let frame = unsafe { appkit::view::presentation_frame(object) };
         if engine::tracing() {
             trace_state(id, gtk, hidden, window, frame.as_ref());
+        }
+        if let Some(dialogs) = &engine.dialogs {
+            if !gtk.is_null() {
+                let wanted = !hidden && appkit::window::is_shown(window) && frame.is_some();
+                let points = frame.as_ref().map(|frame| {
+                    // SAFETY: the window the view is in, which is live.
+                    let density =
+                        f64::from(sdl3::video::window_pixel_density(frame.window)).max(1.0);
+                    (
+                        f64::from(frame.width) / density,
+                        f64::from(frame.height) / density,
+                    )
+                });
+                dialog_tick(engine, dialogs, id, gtk, wanted, points);
+            }
+            continue;
         }
         if gtk.is_null() || surface == 0 {
             continue;

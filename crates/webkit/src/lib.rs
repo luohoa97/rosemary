@@ -6,8 +6,6 @@ mod clipboard;
 mod compositor;
 mod configuration;
 mod data_store;
-// Used by the engine, which a later commit points at it.
-#[allow(dead_code)]
 mod dialog;
 mod engine;
 mod gtk;
@@ -15,8 +13,6 @@ pub mod host;
 mod js;
 mod keys;
 mod legacy;
-// Used by the dialog path, which the following commits add.
-#[allow(dead_code)]
 mod policy;
 mod web_view;
 
