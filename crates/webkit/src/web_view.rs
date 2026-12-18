@@ -1564,7 +1564,12 @@ pub fn tick(engine: &Engine) {
     });
     for (id, object, gtk, surface) in views {
         let (object, gtk) = (object as Id, gtk as Ptr);
-        let hidden = appkit::view::is_hidden_or_has_hidden_ancestor(object);
+        // A fully transparent view is as hidden as one marked so: a guest
+        // renders a page it never means anyone to see this way, and a dialog
+        // for it is a window nobody asked for (INFERRED from the report; the
+        // guest's real way of hiding it is unobserved).
+        let hidden = appkit::view::is_hidden_or_has_hidden_ancestor(object)
+            || appkit::view::effective_alpha(object) <= 0.0;
         // SAFETY: a live view, registered while it is.
         let window = unsafe { appkit::view::window_of(object) };
         let frame = unsafe { appkit::view::presentation_frame(object) };
