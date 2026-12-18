@@ -1,5 +1,5 @@
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Instant;
 
 use sdl3::video::Event;
@@ -296,6 +296,15 @@ fn target_window() -> Option<sdl3::Window> {
     if let Some(dialog) = crate::dialog::modal_window() {
         return Some(dialog);
     }
+    // The window the control surface is driving, so `pointer` measures its
+    // position from the window it was given in.
+    let driven = DRIVEN.load(Ordering::Relaxed);
+    if driven != 0 {
+        let sdl = sdl3::video::window_from_id(driven);
+        if !sdl.is_null() {
+            return Some(sdl);
+        }
+    }
     let chosen = CHOSEN.lock().unwrap_or_else(|e| e.into_inner()).clone();
     match chosen.as_deref().unwrap_or(which) {
         // SAFETY: null or a window this crate made.
@@ -339,6 +348,111 @@ fn main_window() -> Option<sdl3::Window> {
 
 /// The window a `window` step chose, which overrides [`WINDOW_ENV`].
 static CHOSEN: Mutex<Option<String>> = Mutex::new(None);
+
+/// The SDL window id [`drive`] last sent input to, or 0.
+static DRIVEN: AtomicU32 = AtomicU32::new(0);
+
+/// Input from outside the program, on the script's own path: Rosemary's
+/// development control surface (`rosemary/src/devctl.rs`).
+///
+/// It used to push its events into SDL's queue, and a pushed click reached
+/// the program and did nothing. SDL keeps its own idea of where the mouse is
+/// and which buttons are held, updated only by its backends and never by
+/// `SDL_PushEvent`, so `+[NSEvent mouseLocation]`, `CGEventGetLocation` and
+/// `+pressedMouseButtons` all answered 0,0 and nothing held while the event
+/// said otherwise. Scripted input had met the same disagreement and settled
+/// it: [`pointer`] answers where the script put the pointer, and the events
+/// go straight to [`crate::event::deliver`]. The control surface now takes
+/// that path too, so what the program reads back agrees with what it was sent.
+/// Call on the thread that pumps events.
+pub mod drive {
+    use super::*;
+
+    fn place(window: u32, x: f32, y: f32) {
+        DRIVEN.store(window, Ordering::Relaxed);
+        *POINTER.lock().unwrap_or_else(|e| e.into_inner()) = (x, y);
+        MOVED.store(true, Ordering::Relaxed);
+    }
+
+    /// SDL reported motion of its own: a person moved the mouse, or the host
+    /// fed relative motion. The pointer is SDL's again, as it was before
+    /// anything was driven, so a run that mixes the two is not reported at
+    /// the driven point for good. A script from [`ENV`] keeps its pointer.
+    pub(crate) fn real_motion() {
+        if DRIVEN.swap(0, Ordering::Relaxed) != 0 {
+            MOVED.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// The pointer to `(x, y)` in `window`, moved by `delta`, with `buttons`
+    /// (an SDL mask) held.
+    pub fn motion(window: u32, x: f32, y: f32, delta: (f32, f32), buttons: u32) {
+        place(window, x, y);
+        crate::event::deliver(Event::MouseMotion {
+            window,
+            x,
+            y,
+            dx: delta.0,
+            dy: delta.1,
+            buttons,
+        });
+    }
+
+    pub fn button(window: u32, button: u8, down: bool, clicks: u8, x: f32, y: f32) {
+        place(window, x, y);
+        button_event(window, button, down, i64::from(clicks), x, y);
+    }
+
+    /// A wheel turn where the pointer last was; a fraction of a notch is a
+    /// touchpad's, and gets phases.
+    pub fn wheel(window: u32, dx: f32, dy: f32, precise: bool) {
+        DRIVEN.store(window, Ordering::Relaxed);
+        crate::event::deliver(Event::MouseWheel {
+            window,
+            x: dx,
+            y: dy,
+            precise,
+            inverted: false,
+        });
+    }
+
+    /// One key going down or up alone, held for as long as the caller says.
+    pub fn key(window: u32, scancode: u32, keycode: u32, modifiers: u16, down: bool) {
+        DRIVEN.store(window, Ordering::Relaxed);
+        crate::event::deliver(Event::Key {
+            window,
+            scancode,
+            key: keycode,
+            modifiers,
+            down,
+            repeat: false,
+        });
+    }
+
+    /// Press and release, with the text it types between, as a keyboard does.
+    pub fn tap(window: u32, scancode: u32, keycode: u32, modifiers: u16) {
+        DRIVEN.store(window, Ordering::Relaxed);
+        super::key(window, scancode, keycode, modifiers);
+    }
+
+    /// One character, as the US key that types it, or committed as text
+    /// alone when no key does.
+    pub fn character(window: u32, character: char) {
+        DRIVEN.store(window, Ordering::Relaxed);
+        match typed(character) {
+            Some((scancode, shifted)) => super::key(
+                window,
+                scancode,
+                character as u32,
+                if shifted { 0x0001 } else { 0 },
+            ),
+            None => crate::event::deliver(Event::Text {
+                window,
+                text: character.to_string(),
+            }),
+        }
+    }
+}
 
 fn perform(action: &Action) {
     eprintln!("rosemary: appkit: {ENV}: {action:?}");

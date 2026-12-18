@@ -26,6 +26,9 @@ pub fn pump(app: Id) {
         trace_views();
         while let Some(event) = sdl3::video::poll() {
             delivered = true;
+            if matches!(event, sdl3::video::Event::MouseMotion { .. }) {
+                crate::script::drive::real_motion();
+            }
             deliver(event);
         }
         sdl3::pointer::service();
@@ -1138,6 +1141,11 @@ fn mouse_inside_logical_window(id: u32, x: f32, y: f32) -> bool {
 /// The SDL button mask as of the button event being handled. SDL's own state
 /// already includes events still queued behind it.
 static PRESSED_BUTTONS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The SDL button mask as of the events delivered so far.
+pub(crate) fn pressed_buttons() -> u32 {
+    PRESSED_BUTTONS.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Whether any mouse button is down, as of the events delivered so far.
 pub(crate) fn button_is_down() -> bool {
