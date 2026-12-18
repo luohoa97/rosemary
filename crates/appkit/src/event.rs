@@ -441,6 +441,10 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
                 // SAFETY: object resolves this SDL window's live NSWindow.
                 window::refresh_idle_opengl_clip(unsafe { window::sdl_window(object) });
                 window::fit_content_view(object);
+                // A resized store is not drawn into until its views draw
+                // again, and the old frame shows at the new size meanwhile.
+                // Android's `onSurfaceRedrawNeededNative` after a resize.
+                crate::backing::needs_display_in_tree(content, 0);
                 crate::screen::confine_pointer(object);
                 crate::screen::refresh_relative_pointer(window);
             }
