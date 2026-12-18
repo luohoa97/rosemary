@@ -377,6 +377,8 @@ struct Api {
     SDL_GetModState: Option<unsafe extern "C" fn() -> u16>,
     SDL_GetKeyFromScancode: Option<unsafe extern "C" fn(u32, u16, bool) -> u32>,
     SDL_SetHint: Option<unsafe extern "C" fn(*const c_char, *const c_char) -> bool>,
+    SDL_SetHintWithPriority:
+        Option<unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> bool>,
     SDL_GetHint: Option<unsafe extern "C" fn(*const c_char) -> *const c_char>,
     SDL_ResetHint: Option<unsafe extern "C" fn(*const c_char) -> bool>,
     SDL_GetSystemTheme: Option<unsafe extern "C" fn() -> c_int>,
@@ -386,6 +388,15 @@ struct Api {
     SDL_GetNumberProperty: Option<unsafe extern "C" fn(PropertiesId, *const c_char, i64) -> i64>,
     SDL_GetPointerProperty:
         Option<unsafe extern "C" fn(PropertiesId, *const c_char, *mut c_void) -> *mut c_void>,
+    SDL_SetPointerProperty:
+        Option<unsafe extern "C" fn(PropertiesId, *const c_char, *mut c_void) -> bool>,
+    SDL_CreateProperties: Option<unsafe extern "C" fn() -> PropertiesId>,
+    SDL_DestroyProperties: Option<unsafe extern "C" fn(PropertiesId)>,
+    SDL_SetBooleanProperty: Option<unsafe extern "C" fn(PropertiesId, *const c_char, bool) -> bool>,
+    SDL_SetNumberProperty: Option<unsafe extern "C" fn(PropertiesId, *const c_char, i64) -> bool>,
+    SDL_SetStringProperty:
+        Option<unsafe extern "C" fn(PropertiesId, *const c_char, *const c_char) -> bool>,
+    SDL_CreateWindowWithProperties: Option<unsafe extern "C" fn(PropertiesId) -> Window>,
 
     SDL_OpenAudioDeviceStream: Option<
         unsafe extern "C" fn(
@@ -623,6 +634,7 @@ fn api() -> Option<&'static Api> {
             SDL_GetModState,
             SDL_GetKeyFromScancode,
             SDL_SetHint,
+            SDL_SetHintWithPriority,
             SDL_GetHint,
             SDL_ResetHint,
             SDL_GetSystemTheme,
@@ -631,6 +643,13 @@ fn api() -> Option<&'static Api> {
             SDL_GetGlobalProperties,
             SDL_GetNumberProperty,
             SDL_GetPointerProperty,
+            SDL_SetPointerProperty,
+            SDL_CreateProperties,
+            SDL_DestroyProperties,
+            SDL_SetBooleanProperty,
+            SDL_SetNumberProperty,
+            SDL_SetStringProperty,
+            SDL_CreateWindowWithProperties,
             SDL_OpenAudioDeviceStream,
             SDL_DestroyAudioStream,
             SDL_PutAudioStreamData,
@@ -2323,6 +2342,17 @@ pub mod video {
     /// Queue a window event, as the host would send it.
     #[cfg(feature = "test-support")]
     pub fn push_window_event_for_test(kind: u32, window: Window) -> bool {
+        push_window_event(kind, window)
+    }
+
+    /// Ask for `window` to close, as its close button does: SDL's event, and
+    /// what a program does with it is its own. For a window whose frame is
+    /// not SDL's, so that SDL never sees the button.
+    pub fn request_window_close(window: Window) -> bool {
+        push_window_event(event_type::WINDOW_CLOSE_REQUESTED, window)
+    }
+
+    fn push_window_event(kind: u32, window: Window) -> bool {
         let Some(push) = api().and_then(|api| api.SDL_PushEvent) else {
             return false;
         };
@@ -2592,7 +2622,9 @@ pub mod video {
     pub fn init_video() -> bool {
         let mut up = VIDEO_UP.lock().unwrap_or_else(|e| e.into_inner());
         if !*up {
-            if cfg!(any(target_os = "linux", target_os = "freebsd"))
+            let external = use_external_wayland_display();
+            if !external
+                && cfg!(any(target_os = "linux", target_os = "freebsd"))
                 && get_hint(c"SDL_VIDEO_DRIVER").is_none()
             {
                 // Hack for an SDL bug where SDL mistakenly classifies Niri as incapable of being
@@ -2634,6 +2666,75 @@ pub mod video {
     }
 
     static VIDEO_UP: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
+    /// What supplies the `wl_display` SDL should draw on, for a host that
+    /// already holds a connection (a toolkit window SDL's surfaces will be
+    /// children of).
+    static EXTERNAL_WAYLAND_DISPLAY: std::sync::Mutex<Option<fn() -> *mut c_void>> =
+        std::sync::Mutex::new(None);
+
+    /// Have SDL's Wayland driver use the connection `provider` returns, in
+    /// place of opening its own, when video next starts.
+    ///
+    /// SDL surfaces on a connection of their own cannot be made subsurfaces of
+    /// a toolkit's, since a `wl_subsurface` names both surfaces on one
+    /// connection. The provider runs inside [`init_video`], once, before SDL
+    /// is initialised and with the video lock held, so it must not call back
+    /// into this module. It is asked lazily because whatever opens the
+    /// connection has to run on the video thread and ahead of anything else
+    /// that starts video. A null answer leaves SDL to open its own.
+    ///
+    /// SDL borrows the connection: it does not disconnect it on quit.
+    pub fn set_external_wayland_display(provider: fn() -> *mut c_void) {
+        *EXTERNAL_WAYLAND_DISPLAY
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(provider);
+    }
+
+    /// Hand the provider's connection to SDL, if there is one. True when SDL
+    /// was told to use it, and so must be on the Wayland driver.
+    fn use_external_wayland_display() -> bool {
+        let provider = *EXTERNAL_WAYLAND_DISPLAY
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(display) = provider.map(|provider| provider()) else {
+            return false;
+        };
+        let Some(api) = api() else {
+            return false;
+        };
+        let (Some(globals), Some(set), Some(priority)) = (
+            api.SDL_GetGlobalProperties,
+            api.SDL_SetPointerProperty,
+            api.SDL_SetHintWithPriority,
+        ) else {
+            return false;
+        };
+        if display.is_null() {
+            return false;
+        }
+        // SAFETY: takes nothing; a property name SDL documents, and a live
+        // connection the provider owns for the life of the process.
+        let told = unsafe { set(globals(), PROP_GLOBAL_WAYLAND_DISPLAY.as_ptr(), display) };
+        // SAFETY: two NUL-terminated strings. An override, because a
+        // `SDL_VIDEO_DRIVER` in the environment would otherwise win and SDL
+        // would ignore a connection that a toolkit window is already on.
+        let forced = unsafe {
+            priority(
+                c"SDL_VIDEO_DRIVER".as_ptr(),
+                c"wayland".as_ptr(),
+                HINT_PRIORITY_OVERRIDE,
+            )
+        };
+        told && forced
+    }
+
+    /// `SDL_PROP_GLOBAL_VIDEO_WAYLAND_WL_DISPLAY_POINTER`, which SDL reads at
+    /// initialisation as the connection to use and writes back as its own.
+    const PROP_GLOBAL_WAYLAND_DISPLAY: &CStr = c"SDL.video.wayland.wl_display";
+
+    /// `SDL_HINT_OVERRIDE`.
+    const HINT_PRIORITY_OVERRIDE: c_int = 2;
 
     /// How the host presents this process, as `NSApplicationActivationPolicy`
     /// does: in the Dock, as an agent without one, or not at all.
@@ -3694,6 +3795,89 @@ pub mod video {
             false => create_native_window(title, width, height, flags)?,
         };
         register_live_window(window, None);
+        Some(window)
+    }
+
+    /// How a window is made when `SDL_CreateWindow`'s four arguments are not
+    /// enough.
+    pub struct WindowOptions<'a> {
+        pub title: &'a CStr,
+        pub width: i32,
+        pub height: i32,
+        pub flags: u64,
+        /// Make a Wayland surface for the window and give it no role, so the
+        /// caller can make it a subsurface of its own. SDL then creates no
+        /// `xdg_toplevel` and the compositor will not place, decorate or
+        /// resize the window; the caller does all three. Ignored off Wayland.
+        pub wayland_surface_role_custom: bool,
+    }
+
+    /// Make a window as `options` say, like [`create_window`].
+    ///
+    /// Not on the virtual desktop, whose windows are made by the desktop: a
+    /// surface with no role is meaningless there.
+    pub fn create_window_with_options(options: &WindowOptions) -> Option<Window> {
+        if !init_video() || crate::desktop::active() {
+            return None;
+        }
+        let window = create_native_window_with_options(options)?;
+        register_live_window(window, None);
+        Some(window)
+    }
+
+    /// `SDL_CreateWindowWithProperties`, with the properties a
+    /// [`WindowOptions`] names.
+    fn create_native_window_with_options(options: &WindowOptions) -> Option<Window> {
+        let api = api()?;
+        let (create_properties, destroy, set_boolean, set_number, set_string, create) = (
+            api.SDL_CreateProperties?,
+            api.SDL_DestroyProperties?,
+            api.SDL_SetBooleanProperty?,
+            api.SDL_SetNumberProperty?,
+            api.SDL_SetStringProperty?,
+            api.SDL_CreateWindowWithProperties?,
+        );
+        // SAFETY: takes nothing; the properties are destroyed below, and
+        // every name is a NUL-terminated string SDL documents.
+        let window = unsafe {
+            let properties = create_properties();
+            set_string(
+                properties,
+                c"SDL.window.create.title".as_ptr(),
+                options.title.as_ptr(),
+            );
+            set_number(
+                properties,
+                c"SDL.window.create.width".as_ptr(),
+                i64::from(options.width),
+            );
+            set_number(
+                properties,
+                c"SDL.window.create.height".as_ptr(),
+                i64::from(options.height),
+            );
+            set_number(
+                properties,
+                c"SDL.window.create.flags".as_ptr(),
+                options.flags as i64,
+            );
+            if options.wayland_surface_role_custom {
+                set_boolean(
+                    properties,
+                    c"SDL.window.create.wayland.surface_role_custom".as_ptr(),
+                    true,
+                );
+            }
+            let window = create(properties);
+            destroy(properties);
+            window
+        };
+        if window.is_null() {
+            return None;
+        }
+        if let Some((display, _)) = wayland_surface(window) {
+            crate::wayland::watch(display);
+        }
         Some(window)
     }
 
