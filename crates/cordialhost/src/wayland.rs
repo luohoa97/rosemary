@@ -14,6 +14,7 @@ use crate::dl::{self, Ptr};
 const WL_DISPLAY_GET_REGISTRY: u32 = 1;
 const WL_REGISTRY_BIND: u32 = 0;
 const WL_SUBCOMPOSITOR_GET_SUBSURFACE: u32 = 1;
+const WL_SURFACE_COMMIT: u32 = 6;
 const WL_SUBSURFACE_DESTROY: u32 = 0;
 const WL_SUBSURFACE_SET_POSITION: u32 = 1;
 const WL_SUBSURFACE_PLACE_ABOVE: u32 = 2;
@@ -148,11 +149,24 @@ impl Subsurface {
     /// when GTK next commits the parent. Its position is still double-buffered
     /// against the parent's commit: see [`Self::set_position`].
     ///
+    /// `at` is where the child goes at once, and it is sent here, followed by a
+    /// commit of the child and of `parent`. A subsurface that is made and left
+    /// at its default position sits at (0, 0) of the parent, over the header
+    /// bar, until something happens to commit the parent: GTK commits only
+    /// when it has damage, so a window that is not repainting can show it
+    /// there for ever. Adapted from Cordial's `host_window.rs`
+    /// (GPL-3.0-or-later).
+    ///
     /// # Safety
     ///
     /// All three must be live and on one connection, `child` must have no
     /// other role, and none may be destroyed before this is dropped.
-    pub unsafe fn new(display: Ptr, parent: Ptr, child: Ptr) -> Result<Self, String> {
+    pub unsafe fn new(
+        display: Ptr,
+        parent: Ptr,
+        child: Ptr,
+        at: (i32, i32),
+    ) -> Result<Self, String> {
         let client = client()?;
         // SAFETY: the caller's contract, and libwayland's documented use of a
         // private queue: the registry's events are dispatched here and not on
@@ -228,13 +242,38 @@ impl Subsurface {
                 (client.wl_proxy_get_version)(subsurface),
                 0,
             );
+            (client.wl_proxy_marshal_flags)(
+                subsurface,
+                WL_SUBSURFACE_SET_POSITION,
+                std::ptr::null(),
+                (client.wl_proxy_get_version)(subsurface),
+                0,
+                at.0 as c_int,
+                at.1 as c_int,
+            );
+            // The child's own commit, so it exists as a subsurface with state,
+            // and the parent's, which is what latches the position.
+            (client.wl_proxy_marshal_flags)(
+                child,
+                WL_SURFACE_COMMIT,
+                std::ptr::null(),
+                (client.wl_proxy_get_version)(child),
+                0,
+            );
+            (client.wl_proxy_marshal_flags)(
+                parent,
+                WL_SURFACE_COMMIT,
+                std::ptr::null(),
+                (client.wl_proxy_get_version)(parent),
+                0,
+            );
             (client.wl_display_flush)(display);
             Ok(Self {
                 client,
                 display,
                 subcompositor,
                 subsurface,
-                position: (0, 0),
+                position: at,
                 above: true,
             })
         }
@@ -280,6 +319,37 @@ impl Subsurface {
 }
 
 impl Subsurface {
+    /// Commit `parent` now, with nothing attached.
+    ///
+    /// `gtk_widget_queue_draw` asks GTK to repaint; it does not make it. GSK
+    /// renders an unchanged node tree as no damage and so no
+    /// `wl_surface.commit`, and a position, a stacking change or a region sent
+    /// while the window's own content is unchanged then stays pending until
+    /// something else repaints it (Cordial issue #7: alt-tab "fixed" it,
+    /// because focus restyles the header bar). A commit with nothing attached
+    /// applies pending subsurface state and changes nothing else. Run it on
+    /// GTK's thread between frames, as the pump does. Adapted from Cordial's
+    /// `android/wayland.rs` (GPL-3.0-or-later).
+    ///
+    /// The caller holds `sdl3::compositor::guard()`.
+    ///
+    /// # Safety
+    ///
+    /// `parent` must be the live `wl_surface` this is a subsurface of.
+    pub unsafe fn commit_parent(&self, parent: Ptr) {
+        // SAFETY: a live `wl_surface`; `commit` takes no arguments.
+        unsafe {
+            (self.client.wl_proxy_marshal_flags)(
+                parent,
+                WL_SURFACE_COMMIT,
+                std::ptr::null(),
+                (self.client.wl_proxy_get_version)(parent),
+                0,
+            );
+            (self.client.wl_display_flush)(self.display);
+        }
+    }
+
     /// Put the child above `parent`, as it starts, or below it.
     ///
     /// A GTK dialog is drawn into its parent's own surface, and a child
