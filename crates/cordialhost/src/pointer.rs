@@ -223,16 +223,7 @@ pub fn lock_on_toplevel() -> bool {
 }
 
 pub fn choose_toplevel(chosen: &str, desktop: &str, session: &str, hyprland: bool) -> bool {
-    match chosen {
-        "toplevel" => return true,
-        "canvas" => return false,
-        _ => {}
-    }
-    let named = |what: &str| {
-        let (d, s) = (desktop.to_ascii_lowercase(), session.to_ascii_lowercase());
-        d.contains(what) || s.contains(what)
-    };
-    named("kde") || named("plasma") || named("hyprland") || hyprland
+    cordial_window_policy::lock_on_toplevel(chosen, desktop, session, hyprland)
 }
 
 /// Whether a locked camera gets the compositor's accelerated deltas. As

@@ -942,6 +942,9 @@ fn pump_hosts() -> Option<&'static str> {
         if HostWindow::take_quit_request() {
             return Some("ctrl+q");
         }
+        if HostWindow::take_fullscreen_toggle() {
+            first.window.set_fullscreen(!first.window.is_fullscreen());
+        }
         let chords = std::mem::take(&mut *COMMAND_CHORDS.lock().unwrap_or_else(|e| e.into_inner()));
         for (window, chord) in chords {
             match chord {

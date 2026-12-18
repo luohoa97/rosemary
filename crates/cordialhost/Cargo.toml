@@ -10,6 +10,8 @@ libc.workspace = true
 # The development control surface's screenshots. Already in the tree for
 # `prefix`, and pure Rust.
 flate2 = "1"
+# Window decisions shared with the Android runtime, so the two hosts cannot drift.
+cordial-window-policy = { git = "https://github.com/luohoa97/cordial", rev = "c22ee79dc211109ee458e7a45c9d5a3f265a3896" }
 
 [lints]
 workspace = true
