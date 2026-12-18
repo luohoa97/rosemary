@@ -31,8 +31,17 @@ const HEADER_HEIGHT_HINT: c_int = 47;
 /// runs, and the caller is the game's event pump, which must return.
 const PUMP_ITERATIONS: u32 = 32;
 
-/// The header bar at its smallest, applied to the window's own class.
-const COMPACT_SHEET: &std::ffi::CStr = c".cordial-engine-host headerbar { min-height: 30px; \
+/// Applied to the window's own class, whatever the title bar choice: a
+/// transparent canvas, so a lowered game surface is not hidden behind the
+/// theme's fill, and the one-pixel visibility anchor in black, which reads as
+/// the screen's edge where the window background would read as a white line.
+const BASE_SHEET: &str = ".cordial-engine-host drawingarea { background-color: transparent; } \
+     .cordial-engine-host .cordial-visibility-anchor { background-color: #000000; \
+     min-height: 1px; }";
+
+/// The header bar at its smallest, added to the base sheet for the compact
+/// title bar.
+const COMPACT_SHEET: &str = " .cordial-engine-host headerbar { min-height: 30px; \
      padding: 0 6px; } .cordial-engine-host headerbar windowcontrols button { \
      min-width: 24px; min-height: 24px; padding: 0; margin: 2px 1px 2px 2px; }";
 
@@ -77,6 +86,8 @@ pub struct HostWindow {
     window: Ptr,
     toolbar: Ptr,
     canvas: Ptr,
+    /// The strip at the foot that stands in for the header bar's visibility.
+    anchor: Ptr,
     title_bar: TitleBar,
     /// What the window was last seen to be, for [`Self::take_fullscreen_change`].
     fullscreen: Cell<bool>,
@@ -146,7 +157,7 @@ impl HostWindow {
         // SAFETY: GTK is initialised, every call below is on its main thread,
         // and each object is owned by the one that holds it (the window owns
         // the toolbar view, which owns the header bar and the canvas).
-        let (window, toolbar, canvas) = unsafe {
+        let (window, toolbar, canvas, anchor) = unsafe {
             let window = (api.adw_window_new)();
             (api.gtk_window_set_title)(window, title.as_ptr());
             (api.gtk_widget_add_css_class)(window, HOST_CLASS.as_ptr());
@@ -167,14 +178,30 @@ impl HostWindow {
             (api.gtk_widget_set_hexpand)(canvas, 1);
             (api.gtk_widget_set_vexpand)(canvas, 1);
             (api.adw_toolbar_view_set_content)(toolbar, canvas);
+            // With no header bar the game's surface is as large as the
+            // window, the compositor sees the GTK surface as covered and sends
+            // it no frame callbacks, and GTK's frame clock then waits for ever
+            // (Cordial ADR-056). One uncovered pixel keeps it visible. Shown
+            // exactly while the header bar is not: see `set_fullscreen_chrome`.
+            let anchor = (api.gtk_box_new)(0, 0);
+            (api.gtk_widget_add_css_class)(anchor, c"cordial-visibility-anchor".as_ptr());
+            (api.gtk_widget_set_size_request)(anchor, -1, geometry::visibility_anchor_height(false));
+            (api.gtk_widget_set_can_target)(anchor, 0);
+            (api.gtk_widget_set_visible)(
+                anchor,
+                (geometry::visibility_anchor_height(title_bar.revealed(false)) > 0) as c_int,
+            );
+            (api.adw_toolbar_view_add_bottom_bar)(toolbar, anchor);
             (api.adw_window_set_content)(window, toolbar);
 
             if !SHEET_ADDED.swap(true, Ordering::AcqRel) {
                 let sheet = (api.gtk_css_provider_new)();
                 let display = (api.gdk_display_get_default)();
+                let mut css = BASE_SHEET.to_string();
                 if title_bar == TitleBar::Compact {
-                    (api.gtk_css_provider_load_from_string)(sheet, COMPACT_SHEET.as_ptr());
+                    css.push_str(COMPACT_SHEET);
                 }
+                (api.gtk_css_provider_load_from_string)(sheet, gtk::c_string(&css).as_ptr());
                 (api.gtk_style_context_add_provider_for_display)(
                     display,
                     sheet,
@@ -183,13 +210,14 @@ impl HostWindow {
             }
             gtk::connect(api, window, c"close-request", close_request);
             (api.gtk_window_present)(window);
-            (window, toolbar, canvas)
+            (window, toolbar, canvas, anchor)
         };
         let host = Self {
             api,
             window,
             toolbar,
             canvas,
+            anchor,
             title_bar,
             fullscreen: Cell::new(false),
         };
@@ -407,12 +435,14 @@ impl HostWindow {
 
     /// Show or hide the header bar as the title bar choice allows.
     pub fn set_fullscreen_chrome(&self, fullscreen: bool) {
-        // SAFETY: a live toolbar view.
+        let revealed = self.title_bar.revealed(fullscreen);
+        // SAFETY: a live toolbar view and its anchor.
         unsafe {
-            (self.api.adw_toolbar_view_set_reveal_top_bars)(
-                self.toolbar,
-                self.title_bar.revealed(fullscreen) as c_int,
-            )
+            (self.api.adw_toolbar_view_set_reveal_top_bars)(self.toolbar, revealed as c_int);
+            (self.api.gtk_widget_set_visible)(
+                self.anchor,
+                (geometry::visibility_anchor_height(revealed) > 0) as c_int,
+            );
         };
     }
 }
