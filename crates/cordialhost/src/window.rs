@@ -17,6 +17,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::dl::Ptr;
+use crate::geometry::Rect;
 use crate::gtk::{self, Api, GrapheneRect};
 use crate::title::{APP_ID, TitleBar, window_title};
 
@@ -70,15 +71,6 @@ impl CloseRequests {
 /// Whether the compact sheet is on the display yet. It is a property of the
 /// display and not of a window, and a second copy would stack.
 static SHEET_ADDED: AtomicBool = AtomicBool::new(false);
-
-/// A rectangle in the window's surface coordinates, whole pixels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Rect {
-    pub x: i32,
-    pub y: i32,
-    pub width: i32,
-    pub height: i32,
-}
 
 pub struct HostWindow {
     api: &'static Api,
@@ -275,13 +267,20 @@ impl HostWindow {
         let (mut dx, mut dy) = (0.0_f64, 0.0_f64);
         // SAFETY: a live toplevel and two doubles.
         unsafe { (self.api.gtk_native_get_surface_transform)(self.window, &mut dx, &mut dy) };
-        let (width, height) = (bounds.width.round() as i32, bounds.height.round() as i32);
-        (width > 0 && height > 0).then(|| Rect {
-            x: (f64::from(bounds.x) + dx).round() as i32,
-            y: (f64::from(bounds.y) + dy).round() as i32,
-            width,
-            height,
-        })
+        Rect::from_bounds((bounds.x, bounds.y, bounds.width, bounds.height), (dx, dy))
+    }
+
+    /// Have GTK draw the window, and so commit its surface, on its next frame.
+    ///
+    /// `wl_subsurface.set_position` and `place_above`/`place_below` are
+    /// double-buffered on the *parent*: they wait for the parent's next commit,
+    /// and GTK commits only when it has drawn. The pump learns of a layout
+    /// change after GTK has already committed it, so a window whose content
+    /// is not animating gets no commit after the request, and the game's
+    /// surface stays where it was until something else repaints the window.
+    pub fn queue_commit(&self) {
+        // SAFETY: a live window.
+        unsafe { (self.api.gtk_widget_queue_draw)(self.window) };
     }
 
     /// Whether the close button was pressed since the last call. The window

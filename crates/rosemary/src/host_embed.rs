@@ -32,7 +32,7 @@ use std::ffi::{CStr, c_void};
 use std::sync::Mutex;
 use std::thread::ThreadId;
 
-use cordialhost::{Close, HostId, HostWindow, Registry, Slot, Subsurface};
+use cordialhost::{Close, HostId, HostWindow, Rect, Registry, Sizing, Slot, Subsurface};
 
 /// What selects this host. The one accepted value names Cordial's.
 pub const ENV: &str = "ROSEMARY_HOST";
@@ -45,8 +45,11 @@ const CANVAS_SIZE: (i32, i32) = (1280, 720);
 struct Child {
     sdl: sdl3::Window,
     subsurface: Subsurface,
-    /// The size the SDL window was last told to be.
-    size: (i32, i32),
+    /// Where the SDL window was last put and how big it was last told to be,
+    /// `None` until it has been.
+    placed: Option<Rect>,
+    /// Whether SDL has taken the size.
+    sizing: Sizing,
 }
 
 /// A host window and what is in it. The child is dropped before the window,
@@ -156,7 +159,9 @@ fn stack(host: &mut Host) {
     let _commits = sdl3::compositor::guard();
     // SAFETY: the host window's own surface, which the child was made a
     // subsurface of and which outlives it.
-    unsafe { child.subsurface.place(parent, !DIALOG_UP.get()) };
+    if unsafe { child.subsurface.place(parent, !DIALOG_UP.get()) } {
+        host.window.queue_commit();
+    }
 }
 
 /// Open the first host window and give SDL its connection. Runs inside the
@@ -335,7 +340,8 @@ fn attach(host: &mut Host, sdl: sdl3::Window) -> bool {
     host.child = Some(Child {
         sdl,
         subsurface,
-        size: (0, 0),
+        placed: None,
+        sizing: Sizing::default(),
     });
     // A window made while the host is full screen is full screen.
     if host.window.is_fullscreen() {
@@ -346,15 +352,29 @@ fn attach(host: &mut Host, sdl: sdl3::Window) -> bool {
 }
 
 /// Keep the window over the canvas.
+///
+/// The position is the canvas's in the host's surface coordinates, shadow
+/// and all, and is worked out afresh each turn. It also changes with the
+/// window not resizing at all: a window going from tiled to floating gains a
+/// shadow, which moves the surface's origin and so the canvas inside it. The
+/// request only takes effect when the host's surface next commits, and GTK
+/// committed the new layout before this heard of it, so a change asks for one.
 fn place(host: &mut Host) {
     let (Some(child), Some(rect)) = (host.child.as_mut(), host.window.canvas_rect()) else {
         return;
     };
+    let change = rect.change_from(child.placed);
     let _commits = sdl3::compositor::guard();
-    child.subsurface.set_position(rect.x, rect.y);
+    if change.moved && child.subsurface.set_position(rect.x, rect.y) {
+        host.window.queue_commit();
+    }
+    child.placed = Some(rect);
+    // Not only on a change: SDL is asked again until it reports the size.
     let size = (rect.width, rect.height);
-    if child.size != size {
-        child.size = size;
+    if child
+        .sizing
+        .wants_request(size, sdl3::video::window_size(child.sdl))
+    {
         sdl3::video::set_window_size(child.sdl, size.0, size.1);
     }
 }

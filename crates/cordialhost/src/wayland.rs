@@ -243,17 +243,22 @@ impl Subsurface {
     /// Where the child's top-left is, in the parent's surface coordinates.
     ///
     /// NOTE: `wl_subsurface.set_position` is applied with the parent's next
-    /// commit, whether or not the subsurface is synchronised. GTK commits on
-    /// the layout change that moves the canvas, so the child follows within
-    /// a frame, but a resize drag shows the child a frame or two behind its
-    /// parent. Closing that wants the position and the child's matching
+    /// commit, whether or not the subsurface is synchronised. GTK has already
+    /// committed the layout change that moves the canvas by the time this
+    /// learns of it, so the caller asks for another commit when this reports
+    /// a change; without that a static window shows the child at its old
+    /// place indefinitely. A resize drag still shows the child a frame or two
+    /// behind its parent. Closing that wants the position and the child's matching
     /// buffer to land in one parent commit (`wp_fifo`, or a synchronised
     /// subsurface for the resize frame only); not attempted here.
     ///
+    /// True when that was a change, which only takes effect once the parent
+    /// commits: see [`HostWindow::queue_commit`](crate::HostWindow::queue_commit).
+    ///
     /// The caller holds `sdl3::compositor::guard()`.
-    pub fn set_position(&mut self, x: i32, y: i32) {
+    pub fn set_position(&mut self, x: i32, y: i32) -> bool {
         if self.position == (x, y) {
-            return;
+            return false;
         }
         self.position = (x, y);
         // SAFETY: a live subsurface; two `int` arguments, as the protocol
@@ -270,6 +275,7 @@ impl Subsurface {
             );
             (self.client.wl_display_flush)(self.display);
         }
+        true
     }
 }
 
@@ -282,14 +288,16 @@ impl Subsurface {
     /// parent, the canvas is out of the way of anything the parent draws. Takes
     /// effect with the parent's next commit.
     ///
+    /// True when that was a change.
+    ///
     /// The caller holds `sdl3::compositor::guard()`.
     ///
     /// # Safety
     ///
     /// `parent` must be the live `wl_surface` this is a subsurface of.
-    pub unsafe fn place(&mut self, parent: Ptr, above: bool) {
+    pub unsafe fn place(&mut self, parent: Ptr, above: bool) -> bool {
         if self.above == above {
-            return;
+            return false;
         }
         self.above = above;
         let request = match above {
@@ -309,6 +317,7 @@ impl Subsurface {
             );
             (self.client.wl_display_flush)(self.display);
         }
+        true
     }
 }
 
