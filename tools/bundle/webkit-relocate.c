@@ -3,10 +3,13 @@
  *
  * WebKitGTK finds its helper processes, bwrap and xdg-dbus-proxy at paths
  * fixed when it was built, and has no run-time override outside developer
- * builds. The bundler adds this library to libwebkitgtk's and
- * libjavascriptcoregtk's DT_NEEDED, ahead of GIO, so their calls into the two
- * spawn functions below come here first, in every process that loads them and
- * without LD_PRELOAD. Each call is passed on with those paths rewritten:
+ * builds. The bundler adds this library to the DT_NEEDED of libwebkitgtk,
+ * libjavascriptcoregtk and the Rosemary binary itself, so calls into the two
+ * spawn functions below come here first without LD_PRELOAD. The binary's
+ * entry is the one that counts once GIO is loaded before WebKit: a hosted
+ * run opens GTK RTLD_GLOBAL for its window, the global scope is searched
+ * before WebKit's own, and WebKit's entry alone then loses to GIO. Each call
+ * is passed on with those paths rewritten:
  *
  *   BAKED_LIBEXEC     -> <root>/libexec/webkitgtk-6.0
  *   BAKED_BWRAP       -> the host's bwrap, else the bundle's copy

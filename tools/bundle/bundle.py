@@ -634,6 +634,9 @@ def main():
     files = b.install_libs()
     files.update(b.install_executables())
     glibc_files = b.install_glibc()
+    binary = os.path.join(args.out, "libexec/rosemary")
+    for added in cfg.get("add_needed", {}).get("libexec/rosemary", []):
+        b.patchelf("--add-needed", added, binary)
     b.verify()
     b.needs["libexec/rosemary"] = Elf(cfg["binary"]).glibc_requirement()
     required = max((r for r in b.requirements if r), default=None)
