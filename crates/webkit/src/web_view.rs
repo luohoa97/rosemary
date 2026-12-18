@@ -465,6 +465,12 @@ unsafe extern "C" fn yes(_receiver: Id, _sel: Sel) -> u8 {
     1
 }
 
+/// Link previews are the force-click popover AppKit shows over a link; there is
+/// no such gesture here. Roblox's ad view sets it straight after creating the
+/// view, and with no method the unrecognised selector aborted the client. No
+/// getter is offered, so nothing reads back a preview as being on.
+unsafe extern "C" fn ignore_link_preview(_receiver: Id, _sel: Sel, _value: u8) {}
+
 unsafe extern "C" fn nil(_receiver: Id, _sel: Sel) -> Id {
     std::ptr::null_mut()
 }
@@ -2419,6 +2425,7 @@ pub fn install() {
         "setCustomUserAgent:" => set_custom_user_agent, c"v24@0:8@16";
         "pageZoom" => page_zoom, c"d16@0:8";
         "setPageZoom:" => set_page_zoom, c"v24@0:8d16";
+        "setAllowsLinkPreview:" => ignore_link_preview, c"v20@0:8c16";
         "setValue:forKey:" => set_value_for_key, c"v32@0:8@16@24";
         "acceptsFirstResponder" => yes, c"c16@0:8";
         "becomeFirstResponder" => become_first_responder, c"c16@0:8";
