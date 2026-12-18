@@ -87,6 +87,8 @@ static CLOSE_REQUESTS: CloseRequests = CloseRequests::new();
 /// [`HostWindow::take_quit_request`]. Process-wide: it quits the program,
 /// whichever window it was typed at.
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// F11 was pressed at a host window; see [`HostWindow::take_fullscreen_toggle`].
+static FULLSCREEN_TOGGLE: AtomicBool = AtomicBool::new(false);
 
 /// Close requests by window, so that one window's is not taken for another's.
 struct CloseRequests(Mutex<Vec<usize>>);
@@ -504,6 +506,11 @@ impl HostWindow {
         QUIT_REQUESTED.swap(false, Ordering::AcqRel)
     }
 
+    /// Whether F11 was pressed at any host window since the last call.
+    pub fn take_fullscreen_toggle() -> bool {
+        FULLSCREEN_TOGGLE.swap(false, Ordering::AcqRel)
+    }
+
     /// What was typed at the window since the last call, in order.
     pub fn take_input(&self) -> Vec<Input> {
         // SAFETY: made in `with_title` and freed in `Drop`.
@@ -766,14 +773,22 @@ unsafe extern "C" fn key_pressed(
         keyboard.key_events.set(keyboard.key_events.get() + 1);
         // Ctrl+Q reached the game as a key, which the program can take for
         // Cmd+Q and answer with its own leave-confirmation popup instead of
-        // quitting. Kept from it, press and release, and the host quits.
-        if crate::QuitMode::current() == crate::QuitMode::Host
-            && crate::quit::is_quit_chord(keyval, state)
-        {
-            trace!("key keyval={keyval:#x} state={state:#x} kept from the game: ctrl+q quits");
-            keyboard.swallowed.set(Some(keycode));
-            QUIT_REQUESTED.store(true, Ordering::Release);
-            return 1;
+        // quitting. F11 is Cordial's fullscreen toggle on every runtime. Both
+        // are kept from the game, press and release, and the host acts.
+        match cordial_window_policy::host_chord(keyval, state) {
+            Some(cordial_window_policy::HostChord::Quit) if crate::QuitMode::current() == crate::QuitMode::Host => {
+                trace!("key keyval={keyval:#x} state={state:#x} kept from the game: ctrl+q quits");
+                keyboard.swallowed.set(Some(keycode));
+                QUIT_REQUESTED.store(true, Ordering::Release);
+                return 1;
+            }
+            Some(cordial_window_policy::HostChord::ToggleFullscreen) => {
+                trace!("key keyval={keyval:#x} kept from the game: f11 toggles full screen");
+                keyboard.swallowed.set(Some(keycode));
+                FULLSCREEN_TOGGLE.store(true, Ordering::Release);
+                return 1;
+            }
+            _ => {}
         }
         keyboard.key(controller, keyval, keycode, state, true)
     };
