@@ -11,6 +11,9 @@ mod gtk;
 mod js;
 mod keys;
 mod legacy;
+// Used by the dialog path, which the following commits add.
+#[allow(dead_code)]
+mod policy;
 mod web_view;
 
 /// Send a message: `send!(receiver, "selector:", argument => Type, ...; Return)`.
