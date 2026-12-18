@@ -1535,6 +1535,8 @@ mod tests {
         _lock: std::sync::MutexGuard<'static, ()>,
         associated: bool,
         recentring: Option<Recentring>,
+        suspension: u8,
+        by_drag: bool,
     }
 
     impl MouseState {
@@ -1548,6 +1550,8 @@ mod tests {
                     &mut *RECENTRING.lock().unwrap_or_else(|e| e.into_inner()),
                     recentring,
                 ),
+                suspension: SUSPENSION.swap(suspension::NONE, std::sync::atomic::Ordering::AcqRel),
+                by_drag: DISASSOCIATED_BY_DRAG.swap(false, std::sync::atomic::Ordering::AcqRel),
             }
         }
     }
@@ -1556,6 +1560,8 @@ mod tests {
         fn drop(&mut self) {
             *RECENTRING.lock().unwrap_or_else(|e| e.into_inner()) = self.recentring;
             ASSOCIATED.store(self.associated, std::sync::atomic::Ordering::Release);
+            SUSPENSION.store(self.suspension, std::sync::atomic::Ordering::Release);
+            DISASSOCIATED_BY_DRAG.store(self.by_drag, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -1614,6 +1620,52 @@ mod tests {
         assert_eq!(unsafe { CGAssociateMouseAndMouseCursorPosition(0) }, 0);
         assert!(!mouse_is_associated());
         assert!(!recentring(), "disassociation left the recentre in charge");
+    }
+
+    fn suspension_now() -> u8 {
+        SUSPENSION.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// A drag's release has freed the pointer (what `suspend_relative_pointer`
+    /// records) and the guest, still disassociated, says so again before it
+    /// has seen the release: the pointer stays free until it takes a motion.
+    #[test]
+    fn reasserting_disassociation_keeps_a_release_suspension() {
+        let _state = MouseState::take(false, None);
+        DISASSOCIATED_BY_DRAG.store(true, std::sync::atomic::Ordering::Release);
+        SUSPENSION.store(
+            suspension::AWAITING_MOTION,
+            std::sync::atomic::Ordering::Release,
+        );
+        assert_eq!(unsafe { CGAssociateMouseAndMouseCursorPosition(0) }, 0);
+        assert_eq!(
+            suspension_now(),
+            suspension::AWAITING_MOTION,
+            "a reasserted disassociation took the pointer back before the guest saw the release"
+        );
+        // Back for an event without having taken a motion: still suspended.
+        resume_relative_pointer();
+        assert_eq!(suspension_now(), suspension::AWAITING_MOTION);
+        // It took a motion and came back still disassociated: mouse look
+        // begun with a click, which gets its relative mode back.
+        motion_taken();
+        resume_relative_pointer();
+        assert_eq!(suspension_now(), suspension::NONE);
+        assert!(!DISASSOCIATED_BY_DRAG.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!mouse_is_associated());
+    }
+
+    #[test]
+    fn associating_ends_a_release_suspension() {
+        let _state = MouseState::take(false, None);
+        DISASSOCIATED_BY_DRAG.store(true, std::sync::atomic::Ordering::Release);
+        SUSPENSION.store(
+            suspension::AWAITING_MOTION,
+            std::sync::atomic::Ordering::Release,
+        );
+        assert_eq!(unsafe { CGAssociateMouseAndMouseCursorPosition(1) }, 0);
+        assert!(mouse_is_associated());
+        assert_eq!(suspension_now(), suspension::NONE);
     }
 }
 
@@ -2299,17 +2351,25 @@ static SUSPENSION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::ne
 /// Lasts until the guest has taken that motion: see [`resume_relative_pointer`].
 // FIXME (ACCURACY): until then, a guest that stays disassociated sees its
 // frozen cursor move freely.
+//
+// A window whose pointer a host captures (`sdl3::hosted_pointer`) is held the
+// same way on Wayland, and its host has already let go for a right-drag's
+// release by the time the release gets here: it counts as suspended without
+// reading as relative, or the guest's next reassertion locks it again.
 pub(crate) fn suspend_relative_pointer() {
-    if mouse_is_associated()
-        || !sdl3::video::is_x11()
-        || !DISASSOCIATED_BY_DRAG.load(std::sync::atomic::Ordering::Acquire)
-    {
+    if mouse_is_associated() || !DISASSOCIATED_BY_DRAG.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
+    let x11 = sdl3::video::is_x11();
     let frozen = crate::event::frozen_pointer();
     let mut suspended = false;
     for window in crate::window::sdl_windows() {
+        let hosted = sdl3::hosted_pointer::hosts(window);
+        if !x11 && !hosted {
+            continue;
+        }
         if !sdl3::video::relative_mouse_mode(window) {
+            suspended |= hosted;
             continue;
         }
         // As in apply_mouse_association: the X11 lock goes before SDL leaves
@@ -2423,6 +2483,16 @@ pub(crate) fn release_relative_pointer(window_id: u32) {
 /// Called again when a window takes focus, because SDL leaves the mode when
 /// focus goes and a window made after the guest disassociated never had it.
 pub fn apply_mouse_association() {
+    // A guest reasserting the same disassociation does not end a release's
+    // suspension: Roblox keeps asserting it, once 2.4 ms after a hosted
+    // right-drag's release, before it could have dequeued the release, and
+    // the pointer was locked again as mouse look that no later release frees. The suspension ends with the guest's motion
+    // (`resume_relative_pointer`) or with it associating.
+    if !mouse_is_associated()
+        && SUSPENSION.load(std::sync::atomic::Ordering::Acquire) != suspension::NONE
+    {
+        return;
+    }
     // Whatever it sets supersedes a release's suspension.
     SUSPENSION.store(suspension::NONE, std::sync::atomic::Ordering::Release);
     let relative = !mouse_is_associated();

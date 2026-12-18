@@ -348,8 +348,11 @@ pub(crate) fn absorbs_global_warp() -> bool {
 }
 
 /// Whether pins are the host's: a hosted window's lock holds the cursor
-/// where it was, and SDL's own pointer is not the one to warp.
-pub(crate) fn hosts(window: Window) -> bool {
+/// where it was, and SDL's own pointer is not the one to warp. Also whether
+/// the host already gave the lock up for a drag's right button coming up,
+/// which appkit's release suspension has to know: by the time it sees the
+/// release the window no longer reads as relative.
+pub fn hosts(window: Window) -> bool {
     capture_for(window).is_some()
 }
 
