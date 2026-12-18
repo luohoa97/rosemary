@@ -73,6 +73,19 @@ api! {
     gdk_wayland_display_get_wl_display: fn(Ptr) -> Ptr;
     gdk_wayland_surface_get_wl_surface: fn(Ptr) -> Ptr;
 
+    g_free: fn(Ptr);
+    g_object_unref: fn(Ptr);
+    gtk_event_controller_key_new: fn() -> Ptr;
+    gtk_event_controller_set_propagation_phase: fn(Ptr, c_int);
+    gtk_event_controller_get_current_event: fn(Ptr) -> Ptr;
+    gtk_widget_add_controller: fn(Ptr, Ptr);
+    gtk_im_multicontext_new: fn() -> Ptr;
+    gtk_im_context_set_client_widget: fn(Ptr, Ptr);
+    gtk_im_context_focus_in: fn(Ptr);
+    gtk_im_context_focus_out: fn(Ptr);
+    gtk_im_context_filter_keypress: fn(Ptr, Ptr) -> c_int;
+    gtk_im_context_get_preedit_string: fn(Ptr, *mut *mut c_char, Ptr, *mut c_int);
+    gtk_window_is_active: fn(Ptr) -> c_int;
     gtk_window_set_title: fn(Ptr, *const c_char);
     gtk_window_set_default_size: fn(Ptr, c_int, c_int);
     gtk_window_present: fn(Ptr);
@@ -154,6 +167,25 @@ pub unsafe fn connect(api: &Api, instance: Ptr, signal: &CStr, handler: CloseReq
             signal.as_ptr(),
             handler as *const c_void as Ptr,
             std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            CONNECT_DEFAULT,
+        )
+    };
+}
+
+/// Connect a handler that is given `data`, which it must know the type of.
+///
+/// # Safety
+///
+/// As [`connect`], and `data` must outlive the connection.
+pub unsafe fn connect_with(api: &Api, instance: Ptr, signal: &CStr, handler: Ptr, data: Ptr) {
+    // SAFETY: the caller's contract.
+    unsafe {
+        (api.g_signal_connect_data)(
+            instance,
+            signal.as_ptr(),
+            handler,
+            data,
             std::ptr::null_mut(),
             CONNECT_DEFAULT,
         )

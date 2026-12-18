@@ -33,7 +33,7 @@ use std::sync::Mutex;
 use std::thread::ThreadId;
 
 use cordialhost::{
-    Close, HostId, HostWindow, Rect, Registry, Sizing, Slot, Subsurface, window_title,
+    Close, HostId, HostWindow, Input, Rect, Registry, Sizing, Slot, Subsurface, window_title,
 };
 
 /// What selects this host. The one accepted value names Cordial's.
@@ -54,6 +54,9 @@ struct Child {
     sizing: Sizing,
     /// What the opaque and input regions were last made for.
     regions: Option<(Rect, bool)>,
+    /// Whether the window has been told it has the keyboard. A window made
+    /// by a remake starts without, and is told on the next turn.
+    focused: bool,
 }
 
 /// A host window and what is in it. The child is dropped before the window,
@@ -448,6 +451,7 @@ fn attach(host: &mut Host, sdl: sdl3::Window) -> bool {
         placed: None,
         sizing: Sizing::default(),
         regions: None,
+        focused: false,
     });
     // A window made while the host is full screen is full screen.
     if host.window.is_fullscreen() {
@@ -507,6 +511,42 @@ fn place(host: &mut Host) -> bool {
     commit
 }
 
+/// Give the game's window the keyboard the host has, and what is typed at it.
+///
+/// The compositor sends the keyboard to the host's toplevel, never to the
+/// game's subsurface, so SDL's own keyboard hears nothing; the events are
+/// queued into SDL as its keyboard would have, and appkit reads them from
+/// there like any other. Not when SDL does hold the keyboard on the window
+/// (a compositor that focuses subsurfaces), which would type everything twice.
+fn forward_keyboard(host: &mut Host) {
+    let active = host.window.is_active();
+    let input = host.window.take_input();
+    let Some(child) = host.child.as_mut() else {
+        return;
+    };
+    let sdl = child.sdl;
+    if child.focused != active {
+        child.focused = active;
+        sdl3::video::push_focus(sdl, active);
+    }
+    if sdl3::video::has_real_keyboard_focus(sdl) {
+        return;
+    }
+    for input in input {
+        match input {
+            Input::Key {
+                scancode,
+                key,
+                modifiers,
+                down,
+                repeat,
+            } => sdl3::video::push_key(sdl, scancode, key, modifiers, down, repeat),
+            Input::Text(text) => sdl3::video::push_text(sdl, &text),
+            Input::Preedit { text, cursor } => sdl3::video::push_text_editing(sdl, &text, cursor),
+        };
+    }
+}
+
 /// One turn of the host's own event loop, with the program's pump.
 fn pump() {
     HOSTS.with(|hosts| {
@@ -546,6 +586,7 @@ fn pump() {
             {
                 sdl3::video::set_hosted_fullscreen(child.sdl, on);
             }
+            forward_keyboard(host);
             if host.window.take_close_request() {
                 match REGISTRY.with(|registry| registry.borrow().close(id)) {
                     Some(Close::Ask(sdl)) => {
