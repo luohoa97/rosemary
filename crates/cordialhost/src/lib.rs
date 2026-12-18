@@ -31,10 +31,14 @@ mod dl;
 #[cfg(target_os = "linux")]
 mod gtk;
 #[cfg(target_os = "linux")]
+pub mod pointer;
+#[cfg(target_os = "linux")]
 mod wayland;
 #[cfg(target_os = "linux")]
 mod window;
 
+#[cfg(target_os = "linux")]
+pub use pointer::PointerCapture;
 #[cfg(target_os = "linux")]
 pub use wayland::Subsurface;
 #[cfg(target_os = "linux")]
