@@ -74,6 +74,8 @@ api! {
     gdk_wayland_surface_get_wl_surface: fn(Ptr) -> Ptr;
 
     g_free: fn(Ptr);
+    g_idle_add: fn(Ptr, Ptr) -> u32;
+    g_object_ref: fn(Ptr) -> Ptr;
     g_object_unref: fn(Ptr);
     gtk_event_controller_key_new: fn() -> Ptr;
     gtk_event_controller_set_propagation_phase: fn(Ptr, c_int);

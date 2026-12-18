@@ -645,8 +645,32 @@ impl HostWindow {
                 self.anchor,
                 (geometry::visibility_anchor_height(revealed) > 0) as c_int,
             );
+            // Cordial's Android host found leaving full screen left the bar
+            // missing until the app menu was opened and closed: the reveal
+            // alone need not reach the compositor, because GSK can judge a
+            // full-screen transition frame undamaged and skip the commit. It
+            // queues a redraw from idle, once the change has been handled;
+            // so does this. The window is held until the idle runs, so a
+            // window closed in between is not drawn after it is freed.
+            (self.api.g_idle_add)(
+                redraw_once as Ptr,
+                (self.api.g_object_ref)(self.window),
+            );
         };
     }
+}
+
+/// A `GSourceFunc` for [`HostWindow::set_fullscreen_chrome`]: draw the window
+/// it was given a reference to, let go of it, and run no more.
+unsafe extern "C" fn redraw_once(window: Ptr) -> c_int {
+    if let Ok(api) = gtk::api() {
+        // SAFETY: the reference taken when this was queued, still held.
+        unsafe {
+            (api.gtk_widget_queue_draw)(window);
+            (api.g_object_unref)(window);
+        }
+    }
+    0
 }
 
 impl Keyboard {
