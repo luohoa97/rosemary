@@ -19,6 +19,16 @@ pub struct GrapheneRect {
     pub height: f32,
 }
 
+/// `cairo_rectangle_int_t`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CairoRectInt {
+    pub x: c_int,
+    pub y: c_int,
+    pub width: c_int,
+    pub height: c_int,
+}
+
 /// `G_CONNECT_DEFAULT`.
 pub const CONNECT_DEFAULT: c_int = 0;
 /// `GTK_STYLE_PROVIDER_PRIORITY_APPLICATION`.
@@ -75,6 +85,16 @@ api! {
     gtk_widget_set_vexpand: fn(Ptr, c_int);
     gtk_widget_queue_draw: fn(Ptr);
     gtk_widget_compute_bounds: fn(Ptr, Ptr, *mut GrapheneRect) -> c_int;
+    gtk_widget_get_width: fn(Ptr) -> c_int;
+    gtk_widget_get_height: fn(Ptr) -> c_int;
+    gdk_surface_get_width: fn(Ptr) -> c_int;
+    gdk_surface_get_height: fn(Ptr) -> c_int;
+    gdk_surface_set_input_region: fn(Ptr, Ptr);
+    gdk_surface_set_opaque_region: fn(Ptr, Ptr);
+    cairo_region_create: fn() -> Ptr;
+    cairo_region_destroy: fn(Ptr);
+    cairo_region_union_rectangle: fn(Ptr, *const CairoRectInt) -> c_int;
+    cairo_region_subtract_rectangle: fn(Ptr, *const CairoRectInt) -> c_int;
     gtk_native_get_surface: fn(Ptr) -> Ptr;
     gtk_native_get_surface_transform: fn(Ptr, *mut f64, *mut f64);
     gtk_drawing_area_new: fn() -> Ptr;
