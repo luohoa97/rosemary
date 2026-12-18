@@ -1,0 +1,84 @@
+name: cordial-upstream-sync
+
+# Keeps the Cordial patch series on top of microlift/rosemary. A clean rebase
+# opens a pull request; a conflict opens an issue naming the patch, so the
+# series is never rewritten behind anybody's back.
+
+on:
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: cordial-upstream-sync
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: cordial
+          fetch-depth: 0
+
+      - name: Fetch upstream
+        run: |
+          git remote add upstream https://github.com/microlift/rosemary.git
+          git fetch --quiet upstream main
+          echo "behind=$(git rev-list --count cordial..upstream/main)" >> "$GITHUB_ENV"
+
+      - name: Rebase the series
+        id: rebase
+        if: env.behind != '0'
+        env:
+          GIT_AUTHOR_NAME: cordial-upstream-sync
+          GIT_AUTHOR_EMAIL: noreply@users.noreply.github.com
+          GIT_COMMITTER_NAME: cordial-upstream-sync
+          GIT_COMMITTER_EMAIL: noreply@users.noreply.github.com
+        run: |
+          set -u
+          branch="sync/upstream-$(git rev-parse --short upstream/main)"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          git checkout -q -b "$branch"
+          if git rebase upstream/main; then
+            echo "clean=true" >> "$GITHUB_OUTPUT"
+            git push --force-with-lease origin "$branch"
+          else
+            echo "clean=false" >> "$GITHUB_OUTPUT"
+            git rebase --show-current-patch | head -n 1 > /tmp/patch.txt
+            git status --short | grep -E '^(UU|AA|DU|UD)' > /tmp/conflicts.txt || true
+            git rebase --abort
+          fi
+
+      - name: Open a pull request
+        if: steps.rebase.outputs.clean == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh pr create --base cordial --head "${{ steps.rebase.outputs.branch }}" \
+            --title "Rebase onto upstream $(git rev-parse --short upstream/main)" \
+            --body "The Cordial series applies cleanly on microlift/rosemary main. Merge once the cordial-release run is green." \
+            || echo "a pull request for this branch already exists"
+
+      - name: Open an issue
+        if: steps.rebase.outputs.clean == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "Upstream main no longer rebases cleanly under the Cordial series."
+            echo
+            echo "Stopped at: $(cat /tmp/patch.txt)"
+            echo
+            echo 'Conflicting files:'
+            echo '```'
+            cat /tmp/conflicts.txt
+            echo '```'
+          } > /tmp/body.md
+          gh issue create --title "Upstream rebase conflict ($(git rev-parse --short upstream/main))" --body-file /tmp/body.md
