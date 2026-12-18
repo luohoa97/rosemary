@@ -15,6 +15,9 @@ darwin.workspace = true
 foundation.workspace = true
 libc.workspace = true
 sdl3.workspace = true
+# The title rule Android's web dialog uses. Pinned by commit: Cordial is a
+# moving target and a fork build must not change under its own lockfile.
+cordial-webview-core = { git = "https://github.com/luohoa97/cordial", rev = "657c662f79af4ca3961c1c2002927ad0c7ab3b4e" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 smithay = { version = "0.7", default-features = false, features = [
