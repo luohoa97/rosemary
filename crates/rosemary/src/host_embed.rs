@@ -161,6 +161,7 @@ fn enable() {
         fullscreen,
     });
     appkit::event::add_pump_hook(pump);
+    crate::host_pointer::install();
     webkit::host::install(webkit::host::Host {
         parent: web_view_parent,
         dialogs_open,
@@ -815,7 +816,10 @@ fn pump() {
                         hosts.retain(|(host, _)| *host != id);
                         continue;
                     }
-                    Some(Close::Exit) | None => std::process::exit(0),
+                    Some(Close::Exit) | None => {
+                        crate::host_pointer::exit();
+                        std::process::exit(0)
+                    }
                 }
             }
             if let Some(host) = host_mut(&mut hosts, id) {
@@ -827,6 +831,20 @@ fn pump() {
             }
         }
         publish_parent(&hosts);
+        let targets = hosts
+            .iter()
+            .filter_map(|(_, host)| {
+                let child = host.child.as_ref().filter(|child| child.surface != 0)?;
+                Some(crate::host_pointer::Target::new(
+                    child.sdl,
+                    host.window.wl_surface()?,
+                    child.surface,
+                    child.placed.map_or((0, 0), |rect| (rect.x, rect.y)),
+                ))
+            })
+            .collect();
+        let display = hosts.first().and_then(|(_, host)| host.window.wl_display());
+        crate::host_pointer::pump(display, targets);
     });
 }
 
