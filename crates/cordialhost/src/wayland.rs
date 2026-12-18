@@ -16,6 +16,8 @@ const WL_REGISTRY_BIND: u32 = 0;
 const WL_SUBCOMPOSITOR_GET_SUBSURFACE: u32 = 1;
 const WL_SUBSURFACE_DESTROY: u32 = 0;
 const WL_SUBSURFACE_SET_POSITION: u32 = 1;
+const WL_SUBSURFACE_PLACE_ABOVE: u32 = 2;
+const WL_SUBSURFACE_PLACE_BELOW: u32 = 3;
 const WL_SUBSURFACE_SET_DESYNC: u32 = 5;
 const WL_MARSHAL_FLAG_DESTROY: u32 = 1;
 const SUBCOMPOSITOR_VERSION: u32 = 1;
@@ -132,6 +134,8 @@ pub struct Subsurface {
     subcompositor: Ptr,
     subsurface: Ptr,
     position: (i32, i32),
+    /// Whether it is above its parent, which is where a subsurface starts.
+    above: bool,
 }
 
 // SAFETY: raw proxies, used from the one thread that owns the connection.
@@ -231,6 +235,7 @@ impl Subsurface {
                 subcompositor,
                 subsurface,
                 position: (0, 0),
+                above: true,
             })
         }
     }
@@ -262,6 +267,45 @@ impl Subsurface {
                 0,
                 x as c_int,
                 y as c_int,
+            );
+            (self.client.wl_display_flush)(self.display);
+        }
+    }
+}
+
+impl Subsurface {
+    /// Put the child above `parent`, as it starts, or below it.
+    ///
+    /// A GTK dialog is drawn into its parent's own surface, and a child
+    /// surface is above its parent by default, so a dialog presented over a
+    /// window whose canvas is a subsurface is painted and never seen. Below the
+    /// parent, the canvas is out of the way of anything the parent draws. Takes
+    /// effect with the parent's next commit.
+    ///
+    /// The caller holds `sdl3::compositor::guard()`.
+    ///
+    /// # Safety
+    ///
+    /// `parent` must be the live `wl_surface` this is a subsurface of.
+    pub unsafe fn place(&mut self, parent: Ptr, above: bool) {
+        if self.above == above {
+            return;
+        }
+        self.above = above;
+        let request = match above {
+            true => WL_SUBSURFACE_PLACE_ABOVE,
+            false => WL_SUBSURFACE_PLACE_BELOW,
+        };
+        // SAFETY: a live subsurface and, by the caller's contract, its parent's
+        // `wl_surface`, which the protocol names as a valid sibling.
+        unsafe {
+            (self.client.wl_proxy_marshal_flags)(
+                self.subsurface,
+                request,
+                std::ptr::null(),
+                (self.client.wl_proxy_get_version)(self.subsurface),
+                0,
+                parent,
             );
             (self.client.wl_display_flush)(self.display);
         }

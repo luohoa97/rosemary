@@ -6,16 +6,21 @@
 //! toplevel and kept over its canvas. The titlebar and menus are GTK's, so
 //! appkit draws none (`appkit::decor::embed`).
 //!
-//! Phase 1: the first titled window only. Later windows, dialogs and popups
-//! are ordinary SDL windows, as is a window the runtime has to remake (a guest
-//! asking for OpenGL). The web view engine is untouched, and still opens its
-//! own GTK display when first used: see `docs/usage.md`.
+//! The first titled window only. Later windows, dialogs and popups are
+//! ordinary SDL windows, as is a window the runtime has to remake (a guest
+//! asking for OpenGL).
+//!
+//! Web views are the exception: GTK is on this window's display from here on,
+//! so the web view engine cannot open a private one, and shows each view as an
+//! `AdwDialog` over this window instead. See `webkit::host`.
 //!
 //! This is the only place that knows both sides, which is why it is here and
 //! neither `appkit` nor `cordialhost` calls the other.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::sync::OnceLock;
+use std::thread::ThreadId;
 
 use cordialhost::{HostWindow, Subsurface};
 
@@ -41,7 +46,20 @@ struct Host {
 thread_local! {
     /// GTK is not thread safe, and everything here runs on the video thread.
     static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
+    /// A web view dialog is up, so the canvas is below the window it is
+    /// presented in. Kept apart from `HOST` so that it can be set while that
+    /// is borrowed.
+    static DIALOG_UP: Cell<bool> = const { Cell::new(false) };
 }
+
+/// The host window's widget and the thread it belongs to, for the web view
+/// engine, which asks from wherever the guest makes its first web view.
+struct Hosted {
+    widget: usize,
+    thread: ThreadId,
+}
+
+static HOSTED: OnceLock<Hosted> = OnceLock::new();
 
 pub fn configure() {
     match std::env::var(ENV).as_deref() {
@@ -63,6 +81,46 @@ fn enable() {
     sdl3::video::set_external_wayland_display(open_host);
     appkit::embed::install(appkit::embed::Embedder { adopt });
     appkit::event::add_pump_hook(pump);
+    webkit::host::install(webkit::host::Host {
+        parent: web_view_parent,
+        dialogs_open,
+    });
+}
+
+fn web_view_parent() -> webkit::host::Parent {
+    use webkit::host::Parent;
+    match HOSTED.get() {
+        None => Parent::None,
+        Some(hosted) if hosted.thread == std::thread::current().id() => {
+            Parent::Window(hosted.widget as *mut c_void)
+        }
+        Some(_) => Parent::OtherThread,
+    }
+}
+
+/// A web view dialog is drawn into the window's own surface, which the
+/// program's canvas is a subsurface above: lower the canvas while one is up.
+fn dialogs_open(open: bool) {
+    DIALOG_UP.set(open);
+    // Applied now if the host is free, and by the next pump if not.
+    HOST.with(|host| {
+        if let Ok(mut host) = host.try_borrow_mut()
+            && let Some(host) = host.as_mut()
+        {
+            stack(host);
+        }
+    });
+}
+
+/// Put the canvas above the window, or below it for a dialog.
+fn stack(host: &mut Host) {
+    let (Some(child), Some(parent)) = (host.child.as_mut(), host.window.wl_surface()) else {
+        return;
+    };
+    let _commits = sdl3::compositor::guard();
+    // SAFETY: the host window's own surface, which the child was made a
+    // subsurface of and which outlives it.
+    unsafe { child.subsurface.place(parent, !DIALOG_UP.get()) };
 }
 
 /// Open the host window and give SDL its connection. Runs inside the first
@@ -80,6 +138,10 @@ fn open_host() -> *mut c_void {
         }
     };
     let display = window.wl_display().unwrap_or(std::ptr::null_mut());
+    let _ = HOSTED.set(Hosted {
+        widget: window.widget() as usize,
+        thread: std::thread::current().id(),
+    });
     HOST.with(|host| {
         *host.borrow_mut() = Some(Host {
             window,
@@ -173,5 +235,6 @@ fn pump() {
             }
         }
         place(host);
+        stack(host);
     });
 }

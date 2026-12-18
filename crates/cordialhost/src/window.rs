@@ -235,6 +235,12 @@ impl HostWindow {
         CLOSE_REQUESTED.swap(false, Ordering::AcqRel)
     }
 
+    /// The window's `GtkWidget`, which a dialog is presented over. Valid for as
+    /// long as this window is, and for GTK's thread only.
+    pub fn widget(&self) -> *mut c_void {
+        self.window
+    }
+
     pub fn set_title(&self, title: &str) {
         let title = gtk::c_string(title);
         // SAFETY: a live window and a NUL-terminated title, which GTK copies.
