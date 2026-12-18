@@ -50,6 +50,7 @@ api! {
     adw_header_bar_set_title_widget: fn(Ptr, Ptr);
     adw_window_title_new: fn(*const c_char, *const c_char) -> Ptr;
     adw_window_title_set_title: fn(Ptr, *const c_char);
+    gtk_widget_get_parent: fn(Ptr) -> Ptr;
     gtk_widget_set_hexpand: fn(Ptr, c_int);
     gtk_widget_set_vexpand: fn(Ptr, c_int);
 }
@@ -119,6 +120,14 @@ impl Dialogs {
             Parent::Window(_) => Ok(Some(Dialogs { host, adw: adw()? })),
         }
     }
+}
+
+/// What a view holds while its dialog is up. Both are references this owns.
+#[derive(Clone, Copy)]
+pub struct Shown {
+    pub dialog: usize,
+    /// The `AdwWindowTitle` in the header bar, which says whose page it is.
+    pub title: usize,
 }
 
 /// How big a dialog is when nothing says: Cordial's own web window.
