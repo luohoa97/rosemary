@@ -185,7 +185,11 @@ impl HostWindow {
             // exactly while the header bar is not: see `set_fullscreen_chrome`.
             let anchor = (api.gtk_box_new)(0, 0);
             (api.gtk_widget_add_css_class)(anchor, c"cordial-visibility-anchor".as_ptr());
-            (api.gtk_widget_set_size_request)(anchor, -1, geometry::visibility_anchor_height(false));
+            (api.gtk_widget_set_size_request)(
+                anchor,
+                -1,
+                geometry::visibility_anchor_height(false),
+            );
             (api.gtk_widget_set_can_target)(anchor, 0);
             (api.gtk_widget_set_visible)(
                 anchor,
