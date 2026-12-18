@@ -44,9 +44,6 @@ struct Event {
     delta: NSPoint,
     magnification: CGFloat,
     phase: u64,
-    /// `-momentumPhase`: nonzero only on the synthesised inertia of a precise
-    /// scroll. See `crate::inertia`.
-    momentum_phase: u64,
     /// `-scrollingDeltaX/Y` in points, which differs from `delta` (lines) only
     /// when `precise`.
     scrolling: NSPoint,
@@ -119,7 +116,6 @@ reader! {
     delta_y -> CGFloat { |e| e.delta.y },
     magnification -> CGFloat { |e| e.magnification },
     phase -> u64 { |e| e.phase },
-    momentum_phase -> u64 { |e| e.momentum_phase },
     has_precise_scrolling_deltas -> u8 { |e| e.precise as u8 },
     is_direction_inverted -> u8 { |e| e.inverted as u8 },
     // A stepped wheel has no points of its own, so it answers its line count,
@@ -133,6 +129,12 @@ reader! {
     data1 -> isize { |e| e.data1 },
     data2 -> isize { |e| e.data2 },
     tracking_area -> Id { |e| e.tracking_area },
+}
+
+/// There is never momentum: SDL gives the finger's deltas and Rosemary adds
+/// none, so `-momentumPhase` is always `NSEventPhaseNone`.
+unsafe extern "C" fn no_momentum(_receiver: Id, _sel: Sel) -> u64 {
+    0
 }
 
 unsafe extern "C" fn no(_receiver: Id, _sel: Sel) -> u8 {
@@ -240,7 +242,6 @@ pub struct Fields {
     pub delta: NSPoint,
     pub magnification: CGFloat,
     pub phase: u64,
-    pub momentum_phase: u64,
     pub scrolling: NSPoint,
     pub precise: bool,
     pub inverted: bool,
@@ -273,7 +274,6 @@ pub fn make(fields: Fields) -> Id {
         (*event).delta = fields.delta;
         (*event).magnification = fields.magnification;
         (*event).phase = fields.phase;
-        (*event).momentum_phase = fields.momentum_phase;
         (*event).scrolling = fields.scrolling;
         (*event).precise = fields.precise;
         (*event).inverted = fields.inverted;
@@ -356,7 +356,6 @@ pub fn fields_of(event: Id) -> Option<Fields> {
         delta: e.delta,
         magnification: e.magnification,
         phase: e.phase,
-        momentum_phase: e.momentum_phase,
         scrolling: e.scrolling,
         precise: e.precise,
         inverted: e.inverted,
@@ -720,7 +719,7 @@ pub(crate) fn install() {
         "window" => window, c"@16@0:8";
         "isARepeat" => is_a_repeat, c"c16@0:8";
         "phase" => phase, c"Q16@0:8";
-        "momentumPhase" => momentum_phase, c"Q16@0:8";
+        "momentumPhase" => no_momentum, c"Q16@0:8";
         "hasPreciseScrollingDeltas" => has_precise_scrolling_deltas, c"c16@0:8";
         "isDirectionInvertedFromDevice" => is_direction_inverted, c"c16@0:8";
         "pressure" => pressure, c"f16@0:8";
@@ -989,7 +988,7 @@ mod tests {
             scrolling: NSPoint { x: 0.0, y: 5.0 },
             precise: true,
             inverted: true,
-            momentum_phase: phase::CHANGED,
+            phase: phase::CHANGED,
             ..Fields::default()
         });
         let stepped = make(Fields {
@@ -1007,16 +1006,14 @@ mod tests {
             assert_eq!(super::delta_y(precise, sel("deltaY")), 0.5);
             assert_eq!(super::has_precise_scrolling_deltas(precise, sel("x")), 1);
             assert_eq!(super::is_direction_inverted(precise, sel("x")), 1);
-            assert_eq!(
-                super::momentum_phase(precise, sel("momentumPhase")),
-                phase::CHANGED
-            );
+            assert_eq!(super::phase(precise, sel("phase")), phase::CHANGED);
+            assert_eq!(super::no_momentum(precise, sel("momentumPhase")), 0);
             assert_eq!(
                 super::scrolling_delta_y(stepped, sel("scrollingDeltaY")),
                 2.0
             );
             assert_eq!(super::has_precise_scrolling_deltas(stepped, sel("x")), 0);
-            assert_eq!(super::momentum_phase(stepped, sel("momentumPhase")), 0);
+            assert_eq!(super::no_momentum(stepped, sel("momentumPhase")), 0);
         }
     }
 }
