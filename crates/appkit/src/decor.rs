@@ -195,6 +195,39 @@ pub(crate) fn note_hosted(window: usize, what: &str, facts: &Facts) {
     }
 }
 
+/// The hosted windows whose content runs up under a transparent titlebar, by
+/// SDL window, and how tall that titlebar is in points. Rebuilt every pump.
+static OVERSCANS: Mutex<Vec<(usize, f64)>> = Mutex::new(Vec::new());
+
+/// How far a hosted window's content reaches up under where its titlebar
+/// would be, in points: the titlebar's height for a titled, not full-screen
+/// window that is full-size-content with a transparent titlebar, else zero.
+///
+/// A guest in that state draws a titlebar-sized row of its own at the top of
+/// its content and lays its interface out below it, trusting the transparent
+/// titlebar to sit over that row as it does on a Mac. The Roblox player does
+/// this on its app pages and draws "Roblox" in the row; showing the guest a
+/// different mask, height or set of buttons did not stop it. The host hides
+/// the row under its own header bar instead, which is what this measures.
+pub(crate) fn overscan_for(facts: &Facts) -> f64 {
+    match facts.titled && facts.full_size && facts.titlebar_color.is_some() && !facts.fullscreen {
+        true => f64::from(theme().titlebar_height),
+        false => 0.0,
+    }
+}
+
+/// [`overscan_for`] of the hosted window SDL knows as `sdl`, as of the last
+/// pump; zero for a window this does not know. For the embedding process,
+/// which reads it once a turn and moves the window to match.
+pub fn hosted_overscan(sdl: usize) -> f64 {
+    OVERSCANS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(window, _)| *window == sdl)
+        .map_or(0.0, |(_, points)| *points)
+}
+
 /// Set by [`embed`].
 static EMBEDDED: AtomicBool = AtomicBool::new(false);
 
@@ -994,6 +1027,7 @@ pub(crate) fn pump() {
     let dark = DARK.load(Ordering::Relaxed);
     let mut live = Vec::new();
     let revealing = revealing_window();
+    let mut overscans = Vec::new();
     for window in crate::window::all() {
         let Some(mut facts) = crate::window::facts(window) else {
             continue;
@@ -1003,6 +1037,10 @@ pub(crate) fn pump() {
             // Never reaches the painting below, whatever the window's style:
             // the host's header bar is the only titlebar there is.
             note_hosted(window as usize, "pump", &facts);
+            let points = overscan_for(&facts);
+            if points > 0.0 {
+                overscans.push((facts.sdl, points));
+            }
             continue;
         }
         // A full-screen window's chrome is drawn only while it slides in, as
@@ -1187,6 +1225,7 @@ pub(crate) fn pump() {
         }
         crate::backing::chrome_changed(sdl);
     }
+    *OVERSCANS.lock().unwrap_or_else(|e| e.into_inner()) = overscans;
     // Windows that closed, lost their titlebar or went full screen.
     let gone: Vec<(usize, usize)> = with_chromes(|chromes| {
         let gone: Vec<(usize, usize)> = chromes
@@ -2712,6 +2751,46 @@ mod tests {
         let (titlebar, _) = rows(client, &facts);
         assert_eq!(titlebar, theme().titlebar_height);
         assert_eq!(facts.titlebar_color, None);
+    }
+
+    #[test]
+    fn only_a_full_size_transparent_titled_window_reaches_under_the_host_bar() {
+        let app_page = Facts {
+            titled: true,
+            shown: true,
+            titlebar_color: Some([0, 0, 0, 0]),
+            full_size: true,
+            ..Facts::default()
+        };
+        assert_eq!(overscan_for(&app_page), f64::from(theme().titlebar_height));
+        // The mask a game sets: 0xf, opaque titlebar, title shown.
+        let game = Facts {
+            titlebar_color: None,
+            full_size: false,
+            ..app_page.clone()
+        };
+        assert_eq!(overscan_for(&game), 0.0);
+        for facts in [
+            Facts {
+                fullscreen: true,
+                ..app_page.clone()
+            },
+            Facts {
+                titled: false,
+                ..app_page.clone()
+            },
+            Facts {
+                titlebar_color: None,
+                ..app_page.clone()
+            },
+            Facts {
+                full_size: false,
+                ..app_page.clone()
+            },
+        ] {
+            assert_eq!(overscan_for(&facts), 0.0, "{facts:?}");
+        }
+        assert_eq!(hosted_overscan(0xdead), 0.0, "an unknown window has none");
     }
 
     /// The reveal slides in and out over `REVEAL_SECONDS`, may turn back

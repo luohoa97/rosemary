@@ -95,6 +95,7 @@ api! {
     gtk_window_unfullscreen: fn(Ptr);
     gtk_window_is_fullscreen: fn(Ptr) -> c_int;
     gtk_widget_add_css_class: fn(Ptr, *const c_char);
+    gtk_widget_remove_css_class: fn(Ptr, *const c_char);
     gtk_widget_set_hexpand: fn(Ptr, c_int);
     gtk_widget_set_vexpand: fn(Ptr, c_int);
     gtk_widget_queue_draw: fn(Ptr);
