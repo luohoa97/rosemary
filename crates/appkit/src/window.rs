@@ -157,7 +157,7 @@ pub const WILL_START_LIVE_RESIZE: &str = "NSWindowWillStartLiveResizeNotificatio
 pub const DID_END_LIVE_RESIZE: &str = "NSWindowDidEndLiveResizeNotification";
 
 /// `NSWindowStyleMask`.
-mod style {
+pub(crate) mod style {
     pub const TITLED: usize = 1;
     pub const CLOSABLE: usize = 1 << 1;
     pub const MINIATURIZABLE: usize = 1 << 2;
@@ -1707,7 +1707,17 @@ unsafe extern "C" fn init_with_content_rect(
         None => (width, height),
     };
     let title = crate::metadata::name();
-    let Some(sdl) = sdl3::video::create_window(title, width.max(1), height.max(1), flags) else {
+    let embedded = crate::embed::make_toplevel(
+        style_mask,
+        is_panel(receiver),
+        title,
+        width.max(1),
+        height.max(1),
+        flags,
+    );
+    let Some(sdl) =
+        embedded.or_else(|| sdl3::video::create_window(title, width.max(1), height.max(1), flags))
+    else {
         // A window this runtime cannot make is not something to continue past:
         // every later method would be sent to a window with no SDL window
         // behind it, and each would answer plausibly and do nothing.

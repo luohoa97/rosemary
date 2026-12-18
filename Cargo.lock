@@ -2959,6 +2959,7 @@ dependencies = [
  "avfoundation",
  "clap",
  "contacts",
+ "cordialhost",
  "coreanalytics",
  "coreaudio",
  "corefoundation",
