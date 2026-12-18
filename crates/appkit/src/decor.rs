@@ -351,10 +351,7 @@ fn strip_menus(config: Config, revealed: bool, full_size: bool) -> bool {
 /// The height of the titlebar a full-size content window's content runs
 /// under, in points: the window buttons are drawn over the content there.
 pub(crate) fn overlaid_titlebar_height(config: Config, titled: bool, fullscreen: bool) -> f64 {
-    match draws_chrome(config)
-        && config.decorations == Decorations::Client
-        && titled
-        && !fullscreen
+    match draws_chrome(config) && config.decorations == Decorations::Client && titled && !fullscreen
     {
         true => f64::from(theme().titlebar_height),
         false => 0.0,
@@ -480,7 +477,9 @@ fn guest_height(config: Config, variant: GuestTitlebar, titled: bool, fullscreen
     match config.decorations == Decorations::Embedded
         && variant.height
         && !variant.not_titled
-        && titled && !fullscreen {
+        && titled
+        && !fullscreen
+    {
         true => f64::from(theme().titlebar_height),
         false => overlaid_titlebar_height(config, titled, fullscreen),
     }
@@ -2712,17 +2711,41 @@ mod tests {
         let client = Config::parse(None, None);
         let titlebar = f64::from(theme().titlebar_height);
         let variants = [
-            (GuestTitlebar::from_flags(false, false, false, false), false, false),
-            (GuestTitlebar::from_flags(true, false, false, false), true, false),
-            (GuestTitlebar::from_flags(false, true, false, false), false, true),
-            (GuestTitlebar::from_flags(false, false, true, false), true, true),
+            (
+                GuestTitlebar::from_flags(false, false, false, false),
+                false,
+                false,
+            ),
+            (
+                GuestTitlebar::from_flags(true, false, false, false),
+                true,
+                false,
+            ),
+            (
+                GuestTitlebar::from_flags(false, true, false, false),
+                false,
+                true,
+            ),
+            (
+                GuestTitlebar::from_flags(false, false, true, false),
+                true,
+                true,
+            ),
         ];
         for (variant, height, buttons) in variants {
             assert_eq!((variant.height, variant.buttons), (height, buttons));
             let want = if height { titlebar } else { 0.0 };
             assert_eq!(guest_height(embedded, variant, true, false), want);
-            assert_eq!(guest_height(embedded, variant, true, true), 0.0, "full screen");
-            assert_eq!(guest_height(embedded, variant, false, false), 0.0, "untitled");
+            assert_eq!(
+                guest_height(embedded, variant, true, true),
+                0.0,
+                "full screen"
+            );
+            assert_eq!(
+                guest_height(embedded, variant, false, false),
+                0.0,
+                "untitled"
+            );
             // Never in a window of this runtime's own: plain mode is unchanged.
             assert_eq!(guest_height(client, variant, true, false), titlebar);
             assert_eq!(variant.when(false), GuestTitlebar::default());
@@ -2751,12 +2774,14 @@ mod tests {
         assert!(!both.not_titled, "the pair leaves the third alone");
         let clash = GuestTitlebar::from_flags(true, false, false, true);
         assert_eq!(guest_height(Config::EMBEDDED, clash, true, false), 0.0);
-        assert!(guest_buttons_bar(&Facts {
-            titled: true,
-            closable: true,
-            ..Facts::default()
-        })
-        .is_some());
+        assert!(
+            guest_buttons_bar(&Facts {
+                titled: true,
+                closable: true,
+                ..Facts::default()
+            })
+            .is_some()
+        );
         assert!(guest_buttons_bar(&Facts::default()).is_none());
     }
 

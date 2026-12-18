@@ -231,7 +231,11 @@ fn dump_window(window: Id, lines: &mut Vec<String>) {
     let content = crate::window::content_view_of(window);
     // SAFETY: the content view is a view this crate made, or null.
     let frame_view = unsafe { crate::view::superview_of(content) };
-    let root = if frame_view.is_null() { content } else { frame_view };
+    let root = if frame_view.is_null() {
+        content
+    } else {
+        frame_view
+    };
     lines.push(format!(
         "frame view {} content view {}",
         class_name(frame_view),

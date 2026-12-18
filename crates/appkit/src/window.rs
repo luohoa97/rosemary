@@ -1031,7 +1031,11 @@ fn layout_titlebar(object: Id, size: NSSize) {
 
 /// `-addTitlebarAccessoryViewController:`.
 unsafe extern "C" fn add_titlebar_accessory(receiver: Id, sel: Sel, controller: Id) {
-    crate::guesttrace::call(receiver, "addTitlebarAccessoryViewController:", format_args!("{controller:p}"));
+    crate::guesttrace::call(
+        receiver,
+        "addTitlebarAccessoryViewController:",
+        format_args!("{controller:p}"),
+    );
     let count = accessories_of(receiver).len();
     unsafe { insert_titlebar_accessory(receiver, sel, controller, count) };
 }
@@ -2584,7 +2588,8 @@ unsafe extern "C" fn set_delegate(receiver: Id, _sel: Sel, value: Id) {
 unsafe extern "C" fn set_title(receiver: Id, _sel: Sel, title: Id) {
     if sdl3::trace_host() && !title.is_null() {
         // SAFETY: an `NSString`.
-        let text = String::from_utf8_lossy(&unsafe { foundation::string::bytes(title) }).into_owned();
+        let text =
+            String::from_utf8_lossy(&unsafe { foundation::string::bytes(title) }).into_owned();
         crate::guesttrace::call(receiver, "setTitle:", format_args!("{text:?}"));
     }
     let sdl = window_of(receiver).sdl;
@@ -3506,7 +3511,10 @@ unsafe extern "C" fn set_style_mask(receiver: Id, _sel: Sel, mask: usize) {
     // A program that edits the mask it read back hands the full-screen bit
     // along with it; that bit is the window's state, not a style to keep.
     crate::guesttrace::call(receiver, "setStyleMask:", format_args!("{mask:#x}"));
-    let mask = crate::decor::no_fullsize_mask(crate::decor::guest_no_fullsize(), mask & !style::FULL_SCREEN);
+    let mask = crate::decor::no_fullsize_mask(
+        crate::decor::guest_no_fullsize(),
+        mask & !style::FULL_SCREEN,
+    );
     if window.style_mask != mask {
         trace!("{receiver:p} style {:#x} -> {mask:#x}", window.style_mask);
     }
@@ -4417,7 +4425,11 @@ fn ask_appearance(receiver: Id) {
 }
 
 unsafe extern "C" fn set_titlebar_transparent(receiver: Id, _sel: Sel, flag: u8) {
-    crate::guesttrace::call(receiver, "setTitlebarAppearsTransparent:", format_args!("{}", flag != 0));
+    crate::guesttrace::call(
+        receiver,
+        "setTitlebarAppearsTransparent:",
+        format_args!("{}", flag != 0),
+    );
     let flag = crate::decor::no_fullsize_transparent(crate::decor::guest_no_fullsize(), flag != 0);
     window_of(receiver).titlebar_transparent = usize::from(flag);
 }
@@ -4427,12 +4439,20 @@ unsafe extern "C" fn titlebar_transparent(receiver: Id, _sel: Sel) -> u8 {
         crate::decor::guest_no_fullsize(),
         window_of(receiver).titlebar_transparent != 0,
     ));
-    crate::guesttrace::read(receiver, "titlebarAppearsTransparent", format_args!("{answered}"));
+    crate::guesttrace::read(
+        receiver,
+        "titlebarAppearsTransparent",
+        format_args!("{answered}"),
+    );
     answered
 }
 
 unsafe extern "C" fn set_title_visibility(receiver: Id, _sel: Sel, visibility: isize) {
-    crate::guesttrace::call(receiver, "setTitleVisibility:", format_args!("{visibility}"));
+    crate::guesttrace::call(
+        receiver,
+        "setTitleVisibility:",
+        format_args!("{visibility}"),
+    );
     window_of(receiver).title_visibility =
         crate::decor::no_fullsize_visibility(crate::decor::guest_no_fullsize(), visibility);
 }
