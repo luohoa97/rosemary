@@ -17,6 +17,8 @@ use mimalloc::MiMalloc;
 mod desktop_cli;
 #[cfg(target_os = "linux")]
 mod host_embed;
+#[cfg(target_os = "linux")]
+mod host_pointer;
 mod prefix_cli;
 mod server_cli;
 
