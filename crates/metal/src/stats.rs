@@ -69,6 +69,9 @@ counters!(
     BindMicros = "bind_micros",
     PipelineMicros = "pipeline_micros",
     PipelinePeakMicros = "pipeline_micros_peak",
+    PipelinesAtEncode = "pipelines_at_encode",
+    PipelineAtEncodePeakMicros = "pipeline_at_encode_micros_peak",
+    PipelinesPrewarmed = "pipelines_prewarmed",
     FrameGapPeakMicros = "frame_gap_micros_peak",
     QueueMicros = "queue_micros",
     GpuMicros = "gpu_micros",
@@ -124,7 +127,13 @@ pub fn timed<T>(counter: Counter, body: impl FnOnce() -> T) -> T {
 
 /// Time the driver building one pipeline: the total, the count, and the
 /// slowest single one of the interval, which is what a hitch is.
-pub fn pipeline<T>(body: impl FnOnce() -> T) -> T {
+///
+/// `at_encode` is a compile a draw or dispatch waited on, on the thread
+/// encoding the frame, rather than one made with the pipeline state. Those
+/// are counted apart because they are the hitch a warm cache is meant to
+/// remove: the total alone cannot tell a launch that moved its compiles to
+/// load time from one that still pays them in play.
+pub fn pipeline<T>(at_encode: bool, body: impl FnOnce() -> T) -> T {
     if !enabled() {
         return body();
     }
@@ -134,6 +143,10 @@ pub fn pipeline<T>(body: impl FnOnce() -> T) -> T {
     add(Counter::PipelinesCreated, 1);
     add(Counter::PipelineMicros, micros);
     peak(Counter::PipelinePeakMicros, micros);
+    if at_encode {
+        add(Counter::PipelinesAtEncode, 1);
+        peak(Counter::PipelineAtEncodePeakMicros, micros);
+    }
     value
 }
 

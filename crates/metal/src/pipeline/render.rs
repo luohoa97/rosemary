@@ -496,14 +496,20 @@ impl RenderPipeline {
                 resolve_mask: 0,
                 depth_resolve: None,
             };
-            if let Err(reason) = pipeline.variant(&pipeline.pipeline_key(&expected)) {
+            if let Err(reason) = pipeline.compile(&pipeline.pipeline_key(&expected), false) {
                 gpu::trace(format!("render pipeline creation failed: {reason}"));
             }
         }
         Ok(pipeline)
     }
 
+    /// The Vulkan pipeline a draw under `key` uses, compiled now if no draw
+    /// has asked for it before.
     pub fn variant(&self, key: &RenderVariantKey) -> Result<vk::Pipeline, String> {
+        self.compile(key, true)
+    }
+
+    fn compile(&self, key: &RenderVariantKey, at_encode: bool) -> Result<vk::Pipeline, String> {
         // Compiled without the lock held: a driver can take tens of
         // milliseconds, and other encoders drawing with this state must not
         // wait on a variant they do not need.
@@ -639,7 +645,7 @@ impl RenderPipeline {
             info = info.push_next(&mut rendering);
         }
         // SAFETY: every borrowed structure lives across the call.
-        let pipeline = crate::stats::pipeline(|| unsafe {
+        let pipeline = crate::stats::pipeline(at_encode, || unsafe {
             self.gpu
                 .device
                 .create_graphics_pipelines(self.gpu.pipeline_cache(), &[info], None)

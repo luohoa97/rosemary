@@ -11,6 +11,8 @@ pub(crate) struct ComputePipeline {
     pub inline_samplers: Vec<vk::Sampler>,
     /// One Vulkan pipeline per threadgroup size the guest has dispatched.
     variants: Mutex<crate::hash::FastMap<[u32; 3], vk::Pipeline>>,
+    /// What the prewarm record names this pipeline by.
+    identity: super::warm::Identity,
     /// `ROSEMARY_METAL_PROFILE`: what its dispatches are totalled under.
     pub profile_label: Option<std::sync::Arc<str>>,
 }
@@ -23,7 +25,7 @@ impl ComputePipeline {
     ) -> Result<Self, String> {
         let module = gpu.create_shader_module(&entry.words, &entry.name)?;
         let layouts = layouts_for(gpu, &[&entry.resources])?;
-        Ok(Self {
+        let pipeline = Self {
             gpu,
             device,
             module,
@@ -33,12 +35,65 @@ impl ComputePipeline {
             resources: entry.resources.clone(),
             inline_samplers: inline_samplers(gpu, &entry.resources),
             variants: Mutex::new(Default::default()),
+            identity: super::warm::identity(&entry.words, &entry.name, gpu.driver_uuid()),
             profile_label: crate::profile::pipeline_label(&[entry]),
-        })
+        };
+        pipeline.prewarm();
+        Ok(pipeline)
     }
 
-    /// The Vulkan pipeline for one Metal threadgroup size.
+    /// Compile the sizes this pipeline was dispatched with last launch, so
+    /// those dispatches find their variant made. Metal compiles a pipeline
+    /// state when it is made, so a game makes them where a compile is
+    /// affordable - at load, or on the queue `completionHandler:` creation
+    /// runs on - and that is where these belong.
+    fn prewarm(&self) {
+        let Some(warm) = super::warm::Warm::get() else {
+            return;
+        };
+        let limits = &self.gpu.limits;
+        for size in warm.sizes(&self.identity) {
+            let fits = size
+                .iter()
+                .zip(limits.max_compute_work_group_size)
+                .all(|(dimension, limit)| *dimension <= limit)
+                && size
+                    .iter()
+                    .map(|dimension| u64::from(*dimension))
+                    .product::<u64>()
+                    <= u64::from(limits.max_compute_work_group_invocations);
+            if !fits {
+                continue;
+            }
+            match self.compile(size, false) {
+                Ok(_) => crate::stats::count(crate::stats::Counter::PipelinesPrewarmed),
+                Err(reason) => gpu::trace(format!("compute prewarm failed: {reason}")),
+            }
+        }
+    }
+
+    /// How many Vulkan pipelines this one has compiled.
+    #[cfg(test)]
+    pub fn variant_count(&self) -> usize {
+        self.variants.lock().expect("compute pipeline cache").len()
+    }
+
+    /// Whether the variant for `size` is compiled.
+    #[cfg(test)]
+    pub fn has_variant(&self, size: [u32; 3]) -> bool {
+        self.variants
+            .lock()
+            .expect("compute pipeline cache")
+            .contains_key(&size)
+    }
+
+    /// The Vulkan pipeline for one Metal threadgroup size, compiled now if
+    /// no dispatch has asked for it before.
     pub fn variant(&self, size: [u32; 3]) -> Result<vk::Pipeline, String> {
+        self.compile(size, true)
+    }
+
+    fn compile(&self, size: [u32; 3], at_encode: bool) -> Result<vk::Pipeline, String> {
         // Compiled without the lock held: a driver can take tens of
         // milliseconds, and other encoders drawing with this state must not
         // wait on a variant they do not need.
@@ -79,13 +134,16 @@ impl ComputePipeline {
             self.name.to_string_lossy()
         ));
         // SAFETY: every borrowed structure lives across the call.
-        let pipeline = crate::stats::pipeline(|| unsafe {
+        let pipeline = crate::stats::pipeline(at_encode, || unsafe {
             self.gpu
                 .device
                 .create_compute_pipelines(self.gpu.pipeline_cache(), &[info], None)
         })
         .map_err(|(_, error)| format!("vkCreateComputePipelines failed with {error:?}"))?[0];
         self.gpu.pipeline_created();
+        if at_encode && let Some(warm) = super::warm::Warm::get() {
+            warm.record(&self.identity, size);
+        }
         let mut cache = self.variants.lock().expect("compute pipeline cache");
         match cache.entry(size) {
             std::collections::hash_map::Entry::Occupied(made) => {

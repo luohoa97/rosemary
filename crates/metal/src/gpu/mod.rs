@@ -1079,6 +1079,12 @@ impl Gpu {
         self.pipeline_cache.reopened_bytes(&self.device, initial)
     }
 
+    /// The driver's `pipelineCacheUUID`: what anything derived from its
+    /// compiles, such as which variants to build ahead, is valid for.
+    pub(crate) fn driver_uuid(&self) -> &[u8; vk::UUID_SIZE] {
+        &self.pipeline_cache.uuid
+    }
+
     /// Note that a guest pipeline was made through [`Self::pipeline_cache`].
     pub(crate) fn pipeline_created(&'static self) {
         self.pipeline_cache.created(&self.device);

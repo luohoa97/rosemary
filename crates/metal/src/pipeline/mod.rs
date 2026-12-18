@@ -10,6 +10,7 @@ mod descriptor;
 mod enums;
 mod link;
 mod render;
+mod warm;
 
 use std::sync::Mutex;
 
