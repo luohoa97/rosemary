@@ -206,6 +206,9 @@ struct Swapchain {
     surface: vk::SurfaceKHR,
     handle: vk::SwapchainKHR,
     format: vk::Format,
+    /// The images were made with `TRANSFER_SRC` too, so a screenshot can be
+    /// copied out of one (`crate::screenshot`).
+    readable: bool,
     /// The size the swapchain was actually created at, which is the surface's
     /// answer and not necessarily the one that was asked for.
     extent: vk::Extent2D,
@@ -4989,6 +4992,7 @@ impl Swapchain {
             surface: surface.take(),
             handle: vk::SwapchainKHR::null(),
             format: vk::Format::UNDEFINED,
+            readable: false,
             extent,
             requested: extent,
             pending_rebuild: None,
@@ -5143,6 +5147,14 @@ impl Swapchain {
             "window swapchain: present modes {present_modes:?}, selected {present_mode:?}, images min={} max={} requested={count}",
             capabilities.min_image_count, capabilities.max_image_count
         ));
+        let readable = crate::screenshot::enabled()
+            && capabilities
+                .supported_usage_flags
+                .contains(vk::ImageUsageFlags::TRANSFER_SRC);
+        let usage = match readable {
+            true => vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC,
+            false => vk::ImageUsageFlags::TRANSFER_DST,
+        };
         let info = vk::SwapchainCreateInfoKHR::default()
             .surface(self.surface)
             .min_image_count(count)
@@ -5151,8 +5163,10 @@ impl Swapchain {
             .image_extent(extent)
             .image_array_layers(1)
             // The frame arrives as a blit, never as an attachment: the guest
-            // rendered into its own drawable long before this.
-            .image_usage(vk::ImageUsageFlags::TRANSFER_DST)
+            // rendered into its own drawable long before this. A source as
+            // well when the development control surface is on and the surface
+            // allows it, for its screenshot, which is read out of this image.
+            .image_usage(usage)
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
             .pre_transform(capabilities.current_transform)
             .composite_alpha(alpha)
@@ -5323,6 +5337,7 @@ impl Swapchain {
         self.composite_shape = None;
         self.composite_dirty_since = (keep_fifo || keep_direct).then(Instant::now);
         self.format = chosen.format;
+        self.readable = readable;
         // Formats and extent may both change; present reserves what it needs.
         self.display_blit_images.clear();
         self.extent = extent;
@@ -5722,6 +5737,7 @@ impl Swapchain {
         };
 
         let record_timer = crate::stats::timer();
+        let mut shot = None;
         let device = &self.gpu.device;
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
@@ -5853,6 +5869,27 @@ impl Swapchain {
                     }
                 }
             }
+            if let Some(request) = crate::screenshot::claim(self.window) {
+                shot = match self.readable {
+                    false => {
+                        request.fail("this window's swapchain images cannot be read back");
+                        None
+                    }
+                    true => match crate::screenshot::record(
+                        self.gpu,
+                        command_buffer,
+                        target,
+                        self.format,
+                        self.extent,
+                    ) {
+                        Ok(buffer) => Some((request, buffer, self.format, self.extent)),
+                        Err(why) => {
+                            request.fail(why);
+                            None
+                        }
+                    },
+                };
+            }
             transition_to_present(device, command_buffer, target);
             device
                 .end_command_buffer(command_buffer)
@@ -5864,7 +5901,7 @@ impl Swapchain {
         let injected_submit = self.injected_queue_submit_error.take();
         #[cfg(not(test))]
         let injected_submit: Option<vk::Result> = None;
-        crate::stats::timed(crate::stats::Counter::PresentSubmitMicros, || {
+        let submitted = crate::stats::timed(crate::stats::Counter::PresentSubmitMicros, || {
             if let Some(error) = injected_submit {
                 return Err(format!("injected vkQueueSubmit failure: {error:?}"));
             }
@@ -5874,7 +5911,15 @@ impl Swapchain {
                 &[(acquired, vk::PipelineStageFlags::TRANSFER)],
                 &[blitted],
             )
-        })?;
+        });
+        if submitted.is_err()
+            && let Some((request, buffer, _, _)) = shot.take()
+        {
+            // Never submitted, so nothing writes the buffer.
+            self.gpu.destroy_buffer(buffer);
+            request.fail("the frame's submission failed");
+        }
+        submitted?;
         // The acquire semaphore is consumed only after vkQueueSubmit succeeds.
         self.acquired_unsubmitted = None;
         self.frames[slot].submitted = true;
@@ -5893,6 +5938,14 @@ impl Swapchain {
         #[cfg(test)]
         if result.is_ok() {
             self.presented_images += 1;
+        }
+        if result.is_ok() {
+            crate::screenshot::note_present(self.extent);
+        }
+        if let Some((request, buffer, format, extent)) = shot {
+            // The copy was in the submission, which ran whether or not the
+            // present itself succeeded.
+            crate::screenshot::finish(self.gpu, done, request, buffer, self.window, format, extent);
         }
         // Exclude device loss and allocation failures from present-fence
         // waits. The Gamescope WSI opt-in can also omit a signal on ordinary

@@ -834,6 +834,7 @@ fn present_worker(gpu: &'static Gpu) {
                 let drawable = drawable as Id;
                 if matches!(result, PresentAttempt::Readback) {
                     present_readback(drawable);
+                    crate::screenshot::note_readback_present();
                     complete(drawable);
                 }
                 objc::arc::release(drawable);
