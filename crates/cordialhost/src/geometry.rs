@@ -350,7 +350,10 @@ mod tests {
     #[test]
     fn the_opaque_window_is_the_window_and_not_its_shadowed_surface() {
         // Surface 1636x911 around a 1596x871 window, as measured under sway.
-        assert_eq!(opaque_bounds((1596, 871), (20.0, 20.0)), Some(r(20, 20, 1596, 871)));
+        assert_eq!(
+            opaque_bounds((1596, 871), (20.0, 20.0)),
+            Some(r(20, 20, 1596, 871))
+        );
         assert_eq!(opaque_bounds((0, 0), (20.0, 20.0)), None);
         assert_eq!(opaque_bounds((1596, 0), (0.0, 0.0)), None);
     }
@@ -373,7 +376,10 @@ mod tests {
     fn a_window_too_small_to_inset_claims_nothing() {
         assert!(corner_safe_rects(r(0, 0, 24, 400), 12).is_empty());
         assert!(corner_safe_rects(r(0, 0, 400, 24), 12).is_empty());
-        assert_eq!(corner_safe_rects(r(0, 0, 400, 400), 0), vec![r(0, 0, 400, 400)]);
+        assert_eq!(
+            corner_safe_rects(r(0, 0, 400, 400), 0),
+            vec![r(0, 0, 400, 400)]
+        );
     }
 
     #[test]
@@ -400,7 +406,13 @@ mod tests {
 
     #[test]
     fn a_dialog_takes_the_whole_surface_and_a_short_surface_is_widened() {
-        assert_eq!(input_rects((1280, 767), r(0, 47, 1280, 720), true), vec![r(0, 0, 1280, 767)]);
-        assert_eq!(input_rects((1000, 700), r(0, 47, 1280, 720), true), vec![r(0, 0, 1280, 767)]);
+        assert_eq!(
+            input_rects((1280, 767), r(0, 47, 1280, 720), true),
+            vec![r(0, 0, 1280, 767)]
+        );
+        assert_eq!(
+            input_rects((1000, 700), r(0, 47, 1280, 720), true),
+            vec![r(0, 0, 1280, 767)]
+        );
     }
 }
