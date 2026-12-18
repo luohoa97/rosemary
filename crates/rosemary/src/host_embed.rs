@@ -57,6 +57,11 @@ struct Child {
     /// Whether the window has been told it has the keyboard. A window made
     /// by a remake starts without, and is told on the next turn.
     focused: bool,
+    /// The `wl_surface` SDL had for the window when it was attached, as an
+    /// address, or 0. SDL can give a window another surface (hide and show,
+    /// a fullscreen change); the subsurface is on the old one until it is
+    /// attached again.
+    surface: usize,
 }
 
 /// A host window and what is in it. The child is dropped before the window,
@@ -170,6 +175,7 @@ fn publish_parent(hosts: &[(HostId, Host)]) {
 /// A web view dialog is drawn into its window's own surface, which the
 /// program's canvas is a subsurface above: lower the canvases while one is up.
 fn dialogs_open(open: bool) {
+    trace!("dialogs_open({open}): was {}", DIALOG_UP.get());
     DIALOG_UP.set(open);
     // Applied now if the hosts are free, and by the next pump if not.
     HOSTS.with(|hosts| {
@@ -205,6 +211,11 @@ fn stack(host: &mut Host) -> bool {
     // subsurface of and which outlives it.
     let changed = unsafe { child.subsurface.place(parent, !DIALOG_UP.get()) };
     if changed {
+        trace!(
+            "stack: canvas {} the host window (dialog_up={})",
+            if DIALOG_UP.get() { "below" } else { "above" },
+            DIALOG_UP.get()
+        );
         host.window.queue_commit();
     }
     changed
@@ -452,6 +463,7 @@ fn attach(host: &mut Host, sdl: sdl3::Window) -> bool {
         sizing: Sizing::default(),
         regions: None,
         focused: false,
+        surface: child as usize,
     });
     // A window made while the host is full screen is full screen.
     if host.window.is_fullscreen() {
@@ -461,6 +473,40 @@ fn attach(host: &mut Host, sdl: sdl3::Window) -> bool {
         commit_parent(host);
     }
     true
+}
+
+/// Attach the game's window again when SDL has given it another `wl_surface`.
+///
+/// The subsurface is made on the surface the window had when it was attached.
+/// SDL destroys and makes the surface of a window it hides and shows or
+/// takes in or out of full screen, and a subsurface on the dead one shows
+/// nothing and receives no pointer focus: the window still draws to SDL and
+/// takes the keys the host forwards, and the mouse goes dead. INFERRED as the
+/// cause of mouse input dying after a teleport, which is unmeasured; the
+/// trace says whether the surface ever changes. True when it was attached
+/// again, which the caller then commits.
+fn follow_surface(host: &mut Host) -> bool {
+    let Some(child) = host.child.as_mut() else {
+        return false;
+    };
+    let now = sdl3::video::wayland_surface(child.sdl).map_or(0, |(_, surface)| surface as usize);
+    if now == child.surface {
+        return false;
+    }
+    trace!(
+        "surface changed: sdl {:p} window_id={} wl_surface {:#x} -> {now:#x}",
+        child.sdl,
+        sdl3::video::window_id(child.sdl),
+        child.surface
+    );
+    if now == 0 {
+        // Nothing to attach until SDL makes one; noticed again then.
+        child.surface = 0;
+        return false;
+    }
+    child.surface = now;
+    let sdl = child.sdl;
+    attach(host, sdl)
 }
 
 /// Keep the window over the canvas.
@@ -487,6 +533,7 @@ fn place(host: &mut Host) -> bool {
     let _commits = sdl3::compositor::guard();
     let mut commit = false;
     if change.moved || first {
+        trace!("place: position {},{} (first={first})", rect.x, rect.y);
         child.subsurface.set_position(rect.x, rect.y);
         host.window.queue_commit();
         commit = true;
@@ -496,6 +543,11 @@ fn place(host: &mut Host) -> bool {
     // not move the canvas. Sent when either differs, and committed with it.
     let regions = (rect, DIALOG_UP.get());
     if child.regions != Some(regions) {
+        trace!(
+            "regions refresh: canvas {rect:?} dialog_up={} (was {:?})",
+            regions.1,
+            child.regions
+        );
         child.regions = Some(regions);
         host.window.refresh_regions(regions.0, regions.1);
         commit = true;
@@ -652,7 +704,11 @@ fn pump() {
             {
                 sdl3::video::set_hosted_fullscreen(child.sdl, on);
             }
+            let reattached = follow_surface(host);
             forward_keyboard(host);
+            if reattached {
+                commit_parent(host);
+            }
             if host.window.take_close_request() {
                 match REGISTRY.with(|registry| registry.borrow().close(id)) {
                     Some(Close::Ask(sdl)) => {

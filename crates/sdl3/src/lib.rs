@@ -707,6 +707,15 @@ pub fn trace_host() -> bool {
     *ON.get_or_init(|| std::env::var_os("ROSEMARY_TRACE_HOST").is_some())
 }
 
+/// Say one line of the host trace, when it is on. For what the program asks
+/// SDL to do with a window's pointer and visibility, which is where input that
+/// is alive before a teleport and dead after it would have been changed.
+pub fn host_trace(line: std::fmt::Arguments) {
+    if trace_host() {
+        eprintln!("rosemary: host: sdl: {line}");
+    }
+}
+
 /// What the desktop is told this program is.
 ///
 /// Every field is optional, and one left out stays unset in SDL rather than
@@ -2011,6 +2020,10 @@ pub mod video {
     /// is, and tell the program as SDL would: [`window_flags`] answers it and
     /// a state event follows. Nothing happens when it already is.
     pub fn set_hosted_fullscreen(window: Window, on: bool) {
+        crate::host_trace(format_args!(
+            "set_hosted_fullscreen window_id={} on={on}",
+            window_id(window)
+        ));
         if !HOSTED_FULLSCREEN.set(window, on) {
             return;
         }
@@ -2739,9 +2752,84 @@ pub mod video {
         unsafe { push(&mut raw) }
     }
 
+    /// `ROSEMARY_TRACE_HOST`: every window event SDL queues, by name, and the
+    /// pointer's motion and button counts once a second. Hide, show, destroy
+    /// and the pointer's enter and leave decode to nothing the program acts on,
+    /// so without this a window that lost its surface or its pointer focus
+    /// leaves no line behind.
+    fn trace_raw(tag: u32, raw: &super::Event) {
+        use std::cell::Cell;
+        use std::time::{Duration, Instant};
+        thread_local! {
+            static COUNTS: Cell<[u32; 3]> = const { Cell::new([0; 3]) };
+            static LAST: Cell<Option<Instant>> = const { Cell::new(None) };
+        }
+        let counted = match tag {
+            event_type::MOUSE_MOTION => Some(0),
+            event_type::MOUSE_BUTTON_DOWN | event_type::MOUSE_BUTTON_UP => Some(1),
+            event_type::MOUSE_WHEEL => Some(2),
+            _ => None,
+        };
+        if let Some(slot) = counted {
+            COUNTS.with(|counts| {
+                let mut now = counts.get();
+                now[slot] += 1;
+                counts.set(now);
+            });
+        } else if (0x200..0x220).contains(&tag) {
+            let name = match tag {
+                0x202 => "WINDOW_SHOWN",
+                0x203 => "WINDOW_HIDDEN",
+                event_type::WINDOW_EXPOSED => "WINDOW_EXPOSED",
+                event_type::WINDOW_MOVED => "WINDOW_MOVED",
+                event_type::WINDOW_RESIZED => "WINDOW_RESIZED",
+                event_type::WINDOW_PIXEL_SIZE_CHANGED => "WINDOW_PIXEL_SIZE_CHANGED",
+                event_type::WINDOW_MINIMIZED => "WINDOW_MINIMIZED",
+                event_type::WINDOW_MAXIMIZED => "WINDOW_MAXIMIZED",
+                event_type::WINDOW_RESTORED => "WINDOW_RESTORED",
+                event_type::WINDOW_MOUSE_ENTER => "WINDOW_MOUSE_ENTER",
+                event_type::WINDOW_MOUSE_LEAVE => "WINDOW_MOUSE_LEAVE",
+                event_type::WINDOW_FOCUS_GAINED => "WINDOW_FOCUS_GAINED",
+                event_type::WINDOW_FOCUS_LOST => "WINDOW_FOCUS_LOST",
+                event_type::WINDOW_CLOSE_REQUESTED => "WINDOW_CLOSE_REQUESTED",
+                event_type::WINDOW_HIT_TEST => "WINDOW_HIT_TEST",
+                event_type::WINDOW_DISPLAY_CHANGED => "WINDOW_DISPLAY_CHANGED",
+                event_type::WINDOW_DISPLAY_SCALE_CHANGED => "WINDOW_DISPLAY_SCALE_CHANGED",
+                event_type::WINDOW_ENTER_FULLSCREEN => "WINDOW_ENTER_FULLSCREEN",
+                event_type::WINDOW_LEAVE_FULLSCREEN => "WINDOW_LEAVE_FULLSCREEN",
+                0x219 => "WINDOW_DESTROYED",
+                _ => "WINDOW_OTHER",
+            };
+            // SAFETY: every window event begins with the shared head.
+            let e: WindowEvent = unsafe { decode(raw) };
+            crate::host_trace(format_args!(
+                "event {name} ({tag:#x}) window_id={} data=({}, {})",
+                e.window, e.data1, e.data2
+            ));
+        }
+        let due = LAST.with(|last| {
+            let due = last.get().is_none_or(|at| at.elapsed() >= Duration::from_secs(1));
+            if due {
+                last.set(Some(Instant::now()));
+            }
+            due
+        });
+        if due {
+            let [motion, buttons, wheel] = COUNTS.with(|counts| counts.replace([0; 3]));
+            if motion + buttons + wheel > 0 {
+                crate::host_trace(format_args!(
+                    "pointer events this second: motion={motion} button={buttons} wheel={wheel}"
+                ));
+            }
+        }
+    }
+
     fn translate(raw: &super::Event) -> Event {
         let raw = *raw;
         let tag = kind(&raw);
+        if crate::trace_host() {
+            trace_raw(tag, &raw);
+        }
         // SAFETY: each arm names the structure SDL documents for that tag.
         unsafe {
             match tag {
@@ -4562,6 +4650,11 @@ pub mod video {
         ($($name:ident => $entry:ident, $desktop:expr);* $(;)?) => {
             $(
                 pub fn $name(window: Window) -> bool {
+                    crate::host_trace(format_args!(
+                        "{} window_id={}",
+                        stringify!($name),
+                        window_id(window)
+                    ));
                     let on_desktop: fn(Window) -> Option<bool> = $desktop;
                     if let Some(done) = on_desktop(window) {
                         resample_presentation_window(window);
@@ -6671,6 +6764,10 @@ pub mod video {
     /// the call, which is a host too old for the mode rather than a failure to
     /// enter it.
     pub fn set_relative_mouse_mode(window: Window, enabled: bool) -> bool {
+        crate::host_trace(format_args!(
+            "set_relative_mouse_mode window_id={} enabled={enabled}",
+            window_id(window)
+        ));
         if let Some(done) = crate::desktop::set_relative_mouse_mode(window, enabled) {
             return done;
         }
@@ -6686,6 +6783,10 @@ pub mod video {
     /// Keep the pointer inside `window` while it has focus, still moving and
     /// still reporting positions, or let it go.
     pub fn set_mouse_grab(window: Window, grabbed: bool) -> bool {
+        crate::host_trace(format_args!(
+            "set_mouse_grab window_id={} grabbed={grabbed}",
+            window_id(window)
+        ));
         if let Some(done) = crate::desktop::set_mouse_grab(window, grabbed) {
             return done;
         }
@@ -6699,6 +6800,10 @@ pub mod video {
     /// Keep the pointer inside `rect` of `window` while it has focus, or
     /// anywhere in the window for `None`. In window coordinates.
     pub fn set_mouse_rect(window: Window, rect: Option<Rect>) -> bool {
+        crate::host_trace(format_args!(
+            "set_mouse_rect window_id={} rect={rect:?}",
+            window_id(window)
+        ));
         if let Some(done) = crate::desktop::set_mouse_rect(window, rect) {
             return done;
         }
