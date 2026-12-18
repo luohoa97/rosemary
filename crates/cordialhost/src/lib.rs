@@ -16,8 +16,10 @@
 //! The title bar and window title logic is portable; the window itself is
 //! Linux only.
 
+mod registry;
 mod title;
 
+pub use registry::{Close, HostId, Key, Reaped, Registry, Slot};
 pub use title::{APP_ID, TITLE_BAR_ENV, TITLE_ENV, TitleBar, window_title};
 
 #[cfg(target_os = "linux")]

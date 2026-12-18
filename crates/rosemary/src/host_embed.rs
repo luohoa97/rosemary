@@ -1,34 +1,45 @@
-//! `ROSEMARY_HOST=cordial-adw`: show the program's first window inside
-//! Cordial's libadwaita window instead of in a toplevel of its own.
+//! `ROSEMARY_HOST=cordial-adw`: show the program's windows inside Cordial's
+//! libadwaita windows instead of in toplevels of their own.
 //!
 //! One process, one Wayland connection: GTK opens it, SDL is handed the same
-//! one, and the program's SDL surface is made a `wl_subsurface` of the GTK
+//! one, and the program's SDL surface is made a `wl_subsurface` of a GTK
 //! toplevel and kept over its canvas. The titlebar and menus are GTK's, so
 //! appkit draws none (`appkit::decor::embed`).
 //!
-//! The first titled window only. Later windows, dialogs and popups are
-//! ordinary SDL windows, as is a window the runtime has to remake (a guest
-//! asking for OpenGL).
+//! Every titled window the program makes gets a host window of its own, as a
+//! Mac program expects its windows to be separate ones. The first is made
+//! before the program has one, because GTK has to be first on the display, and
+//! carries the game's title; the others take their titles from the program. A
+//! window the runtime remakes (a guest asking for OpenGL) is a new SDL window
+//! for the same `NSWindow`, and takes the old one's place in its host window.
+//! Closing a host window asks its program window to close and nothing else;
+//! the process ends when the last host window is closed. Dialogs, panels and
+//! popups are ordinary SDL windows. See `cordialhost::Registry` for the rules.
+//!
+//! Full screen is the host window's: the program asking for it, or the
+//! compositor or the user, goes through GTK, and the program is told as SDL
+//! would tell it (`sdl3::video::set_hosted_fullscreen`).
 //!
 //! Web views are the exception: GTK is on this window's display from here on,
 //! so the web view engine cannot open a private one, and shows each view as an
-//! `AdwDialog` over this window instead. See `webkit::host`.
+//! `AdwDialog` over the game's host window instead. See `webkit::host`.
 //!
 //! This is the only place that knows both sides, which is why it is here and
 //! neither `appkit` nor `cordialhost` calls the other.
 
 use std::cell::{Cell, RefCell};
-use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::ffi::{CStr, c_void};
+use std::sync::Mutex;
 use std::thread::ThreadId;
 
-use cordialhost::{HostWindow, Subsurface};
+use cordialhost::{Close, HostId, HostWindow, Registry, Slot, Subsurface};
 
 /// What selects this host. The one accepted value names Cordial's.
 pub const ENV: &str = "ROSEMARY_HOST";
 
-/// How big the canvas starts. The program's own first window size is not
-/// known when the window has to exist, which is before video starts.
+/// How big the game's canvas starts. The program's own first window size is
+/// not known when the window has to exist, which is before video starts. The
+/// windows after it are made at the size the program asks for.
 const CANVAS_SIZE: (i32, i32) = (1280, 720);
 
 struct Child {
@@ -38,28 +49,36 @@ struct Child {
     size: (i32, i32),
 }
 
+/// A host window and what is in it. The child is dropped before the window,
+/// which its surface is a child of.
 struct Host {
-    window: HostWindow,
     child: Option<Child>,
+    window: HostWindow,
 }
 
 thread_local! {
     /// GTK is not thread safe, and everything here runs on the video thread.
-    static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
+    /// Held across calls into GTK and SDL, so a pump reached from inside one
+    /// finds it taken and does nothing.
+    static HOSTS: RefCell<Vec<(HostId, Host)>> = const { RefCell::new(Vec::new()) };
+    /// Which host window holds which window. Borrowed for a lookup and never
+    /// across a call out, so that it can always be asked.
+    static REGISTRY: RefCell<Registry> = RefCell::new(Registry::new());
     /// A web view dialog is up, so the canvas is below the window it is
-    /// presented in. Kept apart from `HOST` so that it can be set while that
+    /// presented in. Kept apart from `HOSTS` so that it can be set while that
     /// is borrowed.
     static DIALOG_UP: Cell<bool> = const { Cell::new(false) };
 }
 
-/// The host window's widget and the thread it belongs to, for the web view
-/// engine, which asks from wherever the guest makes its first web view.
+/// The widget of the window dialogs go over and the thread it belongs to, for
+/// the web view engine, which asks from wherever the guest makes its first web
+/// view. Moves to another window when the game's is destroyed.
 struct Hosted {
     widget: usize,
     thread: ThreadId,
 }
 
-static HOSTED: OnceLock<Hosted> = OnceLock::new();
+static HOSTED: Mutex<Option<Hosted>> = Mutex::new(None);
 
 pub fn configure() {
     match std::env::var(ENV).as_deref() {
@@ -79,7 +98,13 @@ fn enable() {
     }
     appkit::decor::embed();
     sdl3::video::set_external_wayland_display(open_host);
-    appkit::embed::install(appkit::embed::Embedder { adopt });
+    appkit::embed::install(appkit::embed::Embedder {
+        adopt,
+        replace,
+        hosts,
+        retitle,
+        fullscreen,
+    });
     appkit::event::add_pump_hook(pump);
     webkit::host::install(webkit::host::Host {
         parent: web_view_parent,
@@ -89,7 +114,7 @@ fn enable() {
 
 fn web_view_parent() -> webkit::host::Parent {
     use webkit::host::Parent;
-    match HOSTED.get() {
+    match HOSTED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         None => Parent::None,
         Some(hosted) if hosted.thread == std::thread::current().id() => {
             Parent::Window(hosted.widget as *mut c_void)
@@ -98,16 +123,27 @@ fn web_view_parent() -> webkit::host::Parent {
     }
 }
 
-/// A web view dialog is drawn into the window's own surface, which the
-/// program's canvas is a subsurface above: lower the canvas while one is up.
+/// Point dialogs at the window the registry prefers.
+fn publish_parent(hosts: &[(HostId, Host)]) {
+    let preferred = REGISTRY.with(|registry| registry.borrow().preferred());
+    let widget = hosts
+        .iter()
+        .find(|(id, _)| Some(*id) == preferred)
+        .map(|(_, host)| host.window.widget() as usize);
+    *HOSTED.lock().unwrap_or_else(|e| e.into_inner()) = widget.map(|widget| Hosted {
+        widget,
+        thread: std::thread::current().id(),
+    });
+}
+
+/// A web view dialog is drawn into its window's own surface, which the
+/// program's canvas is a subsurface above: lower the canvases while one is up.
 fn dialogs_open(open: bool) {
     DIALOG_UP.set(open);
-    // Applied now if the host is free, and by the next pump if not.
-    HOST.with(|host| {
-        if let Ok(mut host) = host.try_borrow_mut()
-            && let Some(host) = host.as_mut()
-        {
-            stack(host);
+    // Applied now if the hosts are free, and by the next pump if not.
+    HOSTS.with(|hosts| {
+        if let Ok(mut hosts) = hosts.try_borrow_mut() {
+            hosts.iter_mut().for_each(|(_, host)| stack(host));
         }
     });
 }
@@ -123,8 +159,8 @@ fn stack(host: &mut Host) {
     unsafe { child.subsurface.place(parent, !DIALOG_UP.get()) };
 }
 
-/// Open the host window and give SDL its connection. Runs inside the first
-/// start of video, which is the latest GTK can be first on its display.
+/// Open the first host window and give SDL its connection. Runs inside the
+/// first start of video, which is the latest GTK can be first on its display.
 fn open_host() -> *mut c_void {
     let window = match HostWindow::new(CANVAS_SIZE.0, CANVAS_SIZE.1) {
         Ok(window) => window,
@@ -138,57 +174,175 @@ fn open_host() -> *mut c_void {
         }
     };
     let display = window.wl_display().unwrap_or(std::ptr::null_mut());
-    let _ = HOSTED.set(Hosted {
-        widget: window.widget() as usize,
-        thread: std::thread::current().id(),
-    });
-    HOST.with(|host| {
-        *host.borrow_mut() = Some(Host {
-            window,
-            child: None,
-        })
+    let id = REGISTRY.with(|registry| registry.borrow_mut().add_host(true));
+    HOSTS.with(|hosts| {
+        let mut hosts = hosts.borrow_mut();
+        hosts.push((
+            id,
+            Host {
+                child: None,
+                window,
+            },
+        ));
+        publish_parent(&hosts);
     });
     display
 }
 
-/// Make the program's role-less window a subsurface of the host's.
-fn adopt(sdl: sdl3::Window) -> bool {
-    HOST.with(|host| {
-        let mut host = host.borrow_mut();
-        let Some(host) = host.as_mut() else {
-            return false;
-        };
-        let Some((display, child)) = sdl3::video::wayland_surface(sdl) else {
-            eprintln!("rosemary: host: SDL gave the window no Wayland surface");
-            return false;
-        };
-        let (Some(host_display), Some(parent)) =
-            (host.window.wl_display(), host.window.wl_surface())
-        else {
-            return false;
-        };
-        if display != host_display {
-            eprintln!("rosemary: host: SDL is not on the host window's Wayland connection");
-            return false;
-        }
-        let _commits = sdl3::compositor::guard();
-        // SAFETY: three live objects on one connection; the child has no role,
-        // as it was made for this, and the host window outlives it.
-        let subsurface = match unsafe { Subsurface::new(display, parent, child) } {
-            Ok(subsurface) => subsurface,
-            Err(why) => {
-                eprintln!("rosemary: host: no subsurface ({why})");
-                return false;
+/// Run `f` on the hosts, or `None` when they are in use further up the stack.
+fn with_hosts<R>(f: impl FnOnce(&mut Vec<(HostId, Host)>) -> R) -> Option<R> {
+    HOSTS.with(|hosts| hosts.try_borrow_mut().ok().map(|mut hosts| f(&mut hosts)))
+}
+
+fn host_mut(hosts: &mut [(HostId, Host)], id: HostId) -> Option<&mut Host> {
+    hosts
+        .iter_mut()
+        .find(|(host, _)| *host == id)
+        .map(|(_, host)| host)
+}
+
+/// Take a window the program has made, into a host window of its own or the
+/// waiting one.
+fn adopt(sdl: sdl3::Window, title: &CStr, size: (i32, i32)) -> bool {
+    let title = title.to_string_lossy();
+    with_hosts(|hosts| {
+        let slot = REGISTRY.with(|registry| registry.borrow().plan_adopt());
+        let (id, created) = match slot {
+            Slot::Reuse(id) => (id, false),
+            Slot::Create => {
+                // The size the program asked for, which is all of it known.
+                let window = match HostWindow::with_title(size.0.max(1), size.1.max(1), &title) {
+                    Ok(window) => window,
+                    Err(why) => {
+                        eprintln!("rosemary: host: no window for \"{title}\" ({why})");
+                        return false;
+                    }
+                };
+                let id = REGISTRY.with(|registry| registry.borrow_mut().add_host(false));
+                hosts.push((
+                    id,
+                    Host {
+                        child: None,
+                        window,
+                    },
+                ));
+                (id, true)
             }
         };
-        host.child = Some(Child {
-            sdl,
-            subsurface,
-            size: (0, 0),
-        });
-        place(host);
+        let Some(host) = host_mut(hosts, id) else {
+            return false;
+        };
+        let attached = attach(host, sdl);
+        if attached {
+            REGISTRY.with(|registry| registry.borrow_mut().bind(id, sdl as usize));
+            // A waiting window that is not the game's has the title of the
+            // window it held before.
+            let follows = REGISTRY.with(|registry| registry.borrow().follows_program_title(id));
+            if follows && !created {
+                host.window.set_title(&title);
+            }
+        } else if created {
+            REGISTRY.with(|registry| registry.borrow_mut().remove(id));
+            hosts.retain(|(host, _)| *host != id);
+        }
+        publish_parent(hosts);
+        attached
+    })
+    .unwrap_or(false)
+}
+
+/// `new` takes `old`'s place in its host window, which does not close.
+fn replace(old: sdl3::Window, new: sdl3::Window) -> bool {
+    let Some(id) = REGISTRY.with(|registry| registry.borrow().host_of(old as usize)) else {
+        return false;
+    };
+    with_hosts(|hosts| {
+        let Some(host) = host_mut(hosts, id) else {
+            return false;
+        };
+        // Dropping the old child destroys its subsurface, before the caller
+        // destroys the surface it was made from.
+        if !attach(host, new) {
+            return false;
+        }
+        REGISTRY.with(|registry| registry.borrow_mut().replace(old as usize, new as usize));
         true
     })
+    .unwrap_or(false)
+}
+
+fn hosts(window: sdl3::Window) -> bool {
+    REGISTRY.with(|registry| registry.borrow().host_of(window as usize).is_some())
+}
+
+/// The program titled a window. The game's keeps the launcher's title: the
+/// program's is its name, and the window says which build it is.
+fn retitle(window: sdl3::Window, title: &str) {
+    let Some(id) = REGISTRY.with(|registry| registry.borrow().host_of(window as usize)) else {
+        return;
+    };
+    if !REGISTRY.with(|registry| registry.borrow().follows_program_title(id)) {
+        return;
+    }
+    with_hosts(|hosts| {
+        if let Some(host) = host_mut(hosts, id) {
+            host.window.set_title(title);
+        }
+    });
+}
+
+/// The program asked for full screen. The window is it when GTK says so, which
+/// the pump hears, and the program is told then.
+fn fullscreen(window: sdl3::Window, on: bool) -> Option<bool> {
+    let id = REGISTRY.with(|registry| registry.borrow().host_of(window as usize))?;
+    Some(
+        with_hosts(|hosts| match host_mut(hosts, id) {
+            Some(host) => {
+                host.window.set_fullscreen(on);
+                true
+            }
+            None => false,
+        })
+        .unwrap_or(false),
+    )
+}
+
+/// Make the program's role-less window a subsurface of the host's, and the
+/// host's child. Whatever it held before is let go.
+fn attach(host: &mut Host, sdl: sdl3::Window) -> bool {
+    let Some((display, child)) = sdl3::video::wayland_surface(sdl) else {
+        eprintln!("rosemary: host: SDL gave the window no Wayland surface");
+        return false;
+    };
+    let (Some(host_display), Some(parent)) = (host.window.wl_display(), host.window.wl_surface())
+    else {
+        return false;
+    };
+    if display != host_display {
+        eprintln!("rosemary: host: SDL is not on the host window's Wayland connection");
+        return false;
+    }
+    let _commits = sdl3::compositor::guard();
+    // SAFETY: three live objects on one connection; the child has no role,
+    // as it was made for this, and the host window outlives it.
+    let subsurface = match unsafe { Subsurface::new(display, parent, child) } {
+        Ok(subsurface) => subsurface,
+        Err(why) => {
+            eprintln!("rosemary: host: no subsurface ({why})");
+            return false;
+        }
+    };
+    host.child = Some(Child {
+        sdl,
+        subsurface,
+        size: (0, 0),
+    });
+    // A window made while the host is full screen is full screen.
+    if host.window.is_fullscreen() {
+        sdl3::video::set_hosted_fullscreen(sdl, true);
+    }
+    place(host);
+    true
 }
 
 /// Keep the window over the canvas.
@@ -207,34 +361,62 @@ fn place(host: &mut Host) {
 
 /// One turn of the host's own event loop, with the program's pump.
 fn pump() {
-    HOST.with(|host| {
+    HOSTS.with(|hosts| {
         // Held already when the pump is reached from inside `adopt`.
-        let Ok(mut host) = host.try_borrow_mut() else {
+        let Ok(mut hosts) = hosts.try_borrow_mut() else {
             return;
         };
-        let Some(host) = host.as_mut() else {
+        // GTK's main context is the process's, whichever window the events
+        // are for.
+        let Some((_, first)) = hosts.first() else {
             return;
         };
-        host.window.pump();
-        // SDL destroyed it, as a window being remade is: the subsurface
-        // would be on a surface that no longer exists.
-        if host
-            .child
-            .as_ref()
-            .is_some_and(|child| !appkit::window::sdl_windows().contains(&child.sdl))
-        {
-            host.child = None;
-        }
-        if host.window.take_close_request() {
-            match &host.child {
-                Some(child) => {
-                    sdl3::video::request_window_close(child.sdl);
-                }
-                // Nothing of the program's is in it to be asked.
-                None => std::process::exit(0),
+        first.window.pump();
+
+        // SDL destroyed a window, as one being closed is: its subsurface would
+        // be on a surface that no longer exists. A window that was remade was
+        // given to the host first and is not one of these.
+        let live: Vec<usize> = appkit::window::sdl_windows()
+            .into_iter()
+            .map(|window| window as usize)
+            .collect();
+        let reaped = REGISTRY.with(|registry| registry.borrow_mut().reap(&live));
+        for id in &reaped.emptied {
+            if let Some(host) = host_mut(&mut hosts, *id) {
+                host.child = None;
             }
         }
-        place(host);
-        stack(host);
+        hosts.retain(|(id, _)| !reaped.destroy.contains(id));
+
+        let ids: Vec<HostId> = hosts.iter().map(|(id, _)| *id).collect();
+        for id in ids {
+            let Some(host) = host_mut(&mut hosts, id) else {
+                continue;
+            };
+            if let Some(on) = host.window.take_fullscreen_change()
+                && let Some(child) = &host.child
+            {
+                sdl3::video::set_hosted_fullscreen(child.sdl, on);
+            }
+            if host.window.take_close_request() {
+                match REGISTRY.with(|registry| registry.borrow().close(id)) {
+                    Some(Close::Ask(sdl)) => {
+                        sdl3::video::request_window_close(sdl as sdl3::Window);
+                    }
+                    // Nothing of the program's is in it to be asked.
+                    Some(Close::Destroy) => {
+                        REGISTRY.with(|registry| registry.borrow_mut().remove(id));
+                        hosts.retain(|(host, _)| *host != id);
+                        continue;
+                    }
+                    Some(Close::Exit) | None => std::process::exit(0),
+                }
+            }
+            if let Some(host) = host_mut(&mut hosts, id) {
+                place(host);
+                stack(host);
+            }
+        }
+        publish_parent(&hosts);
     });
 }
