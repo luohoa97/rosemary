@@ -724,6 +724,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
                 (x, y)
             };
             crate::cgevent::note_mouse_delta(dx, dy);
+            crate::screen::note_motion_at(x, y);
             crate::screen::hold_at_edge(id, x, y, dx, dy);
             // SDL's position keeps integrating the deltas of a disassociated
             // pointer, so it wanders over the chrome while the cursor the
