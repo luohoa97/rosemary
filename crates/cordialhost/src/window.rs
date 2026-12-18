@@ -52,9 +52,23 @@ const PUMP_ITERATIONS: u32 = 32;
 /// transparent canvas, so a lowered game surface is not hidden behind the
 /// theme's fill, and the one-pixel visibility anchor in black, which reads as
 /// the screen's edge where the window background would read as a white line.
+///
+/// The see-through class is for a game surface below the window that reaches
+/// up behind the header bar (`geometry::layout`): the window and the toolbar
+/// view paint nothing, so the game shows through the canvas, and the header
+/// bar, which inside a toolbar view is drawn with no background of its own and
+/// shows the window's, is given the window's colour back so that it stays
+/// opaque over the row it hides. `@window_bg_color` and not `var()`, which a
+/// GTK before 4.16 drops as a parse error, leaving the header bar clear.
 const BASE_SHEET: &str = ".cordial-engine-host drawingarea { background-color: transparent; } \
      .cordial-engine-host .cordial-visibility-anchor { background-color: #000000; \
-     min-height: 1px; }";
+     min-height: 1px; } \
+     window.cordial-engine-host.cordial-see-through, \
+     .cordial-engine-host.cordial-see-through toolbarview { background-color: transparent; } \
+     .cordial-engine-host.cordial-see-through headerbar { background-color: @window_bg_color; }";
+
+/// The class [`HostWindow::set_see_through`] puts on the window.
+const SEE_THROUGH_CLASS: &std::ffi::CStr = c"cordial-see-through";
 
 /// The header bar at its smallest, added to the base sheet for the compact
 /// title bar.
@@ -108,6 +122,8 @@ pub struct HostWindow {
     title_bar: TitleBar,
     /// What the window was last seen to be, for [`Self::take_fullscreen_change`].
     fullscreen: Cell<bool>,
+    /// Whether the window is see-through, as last set.
+    see_through: Cell<bool>,
     /// What GTK's callbacks fill and [`Self::take_input`] empties. Boxed so
     /// that GTK's callbacks have an address that does not move with `Self`.
     keyboard: *mut Keyboard,
@@ -295,6 +311,7 @@ impl HostWindow {
             anchor,
             title_bar,
             fullscreen: Cell::new(false),
+            see_through: Cell::new(false),
             keyboard,
         };
         host.wait_until_mapped(Duration::from_secs(5))?;
@@ -566,6 +583,36 @@ impl HostWindow {
 
     pub fn title_bar(&self) -> TitleBar {
         self.title_bar
+    }
+
+    /// Whether the header bar is showing, as the title bar choice and the
+    /// full-screen state last seen say.
+    pub fn header_revealed(&self) -> bool {
+        self.title_bar.revealed(self.fullscreen.get())
+    }
+
+    /// Paint nothing over the canvas, for a game surface stacked below the
+    /// window, or paint the theme's background again. The header bar stays
+    /// opaque either way. True when that was a change, which shows with the
+    /// window's next frame; the caller queues one.
+    pub fn set_see_through(&self, on: bool) -> bool {
+        if self.see_through.replace(on) == on {
+            return false;
+        }
+        // SAFETY: a live window and a static class name, which GTK copies.
+        unsafe {
+            match on {
+                true => {
+                    (self.api.gtk_widget_add_css_class)(self.window, SEE_THROUGH_CLASS.as_ptr())
+                }
+                false => {
+                    (self.api.gtk_widget_remove_css_class)(self.window, SEE_THROUGH_CLASS.as_ptr())
+                }
+            }
+            (self.api.gtk_widget_queue_draw)(self.window);
+        }
+        trace!("see-through -> {on}");
+        true
     }
 
     /// Show or hide the header bar as the title bar choice allows.

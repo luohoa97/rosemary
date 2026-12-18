@@ -33,7 +33,8 @@ use std::sync::Mutex;
 use std::thread::ThreadId;
 
 use cordialhost::{
-    Close, HostId, HostWindow, Input, Rect, Registry, Sizing, Slot, Subsurface, window_title,
+    Close, HostId, HostWindow, Input, Layout, Rect, Registry, Sizing, Slot, Subsurface, layout,
+    window_title,
 };
 
 /// What selects this host. The one accepted value names Cordial's.
@@ -48,8 +49,11 @@ struct Child {
     sdl: sdl3::Window,
     subsurface: Subsurface,
     /// Where the SDL window was last put and how big it was last told to be,
-    /// `None` until it has been.
+    /// `None` until it has been: the canvas, and the overscan above it.
     placed: Option<Rect>,
+    /// How far up behind the header bar the window was last put, in logical
+    /// pixels; see `cordialhost::layout`.
+    overscan: i32,
     /// Whether SDL has taken the size.
     sizing: Sizing,
     /// What the opaque and input regions were last made for.
@@ -215,21 +219,23 @@ fn commit_parent(host: &Host) {
     unsafe { child.subsurface.commit_parent(parent) };
 }
 
-/// Put the canvas above the window, or below it for a dialog. True when that
-/// was a change.
+/// Put the canvas above the window, or below it for a dialog or while it
+/// reaches up behind the header bar. True when that was a change.
 fn stack(host: &mut Host) -> bool {
     let (Some(child), Some(parent)) = (host.child.as_mut(), host.window.wl_surface()) else {
         return false;
     };
+    let below = DIALOG_UP.get() || child.overscan > 0;
     let _commits = sdl3::compositor::guard();
     // SAFETY: the host window's own surface, which the child was made a
     // subsurface of and which outlives it.
-    let changed = unsafe { child.subsurface.place(parent, !DIALOG_UP.get()) };
+    let changed = unsafe { child.subsurface.place(parent, !below) };
     if changed {
         trace!(
-            "stack: canvas {} the host window (dialog_up={})",
-            if DIALOG_UP.get() { "below" } else { "above" },
-            DIALOG_UP.get()
+            "stack: canvas {} the host window (dialog_up={} overscan={})",
+            if below { "below" } else { "above" },
+            DIALOG_UP.get(),
+            child.overscan
         );
         host.window.queue_commit();
     }
@@ -475,6 +481,7 @@ fn attach(host: &mut Host, sdl: sdl3::Window) -> bool {
         sdl,
         subsurface,
         placed: None,
+        overscan: 0,
         sizing: Sizing::default(),
         regions: None,
         focused: false,
@@ -484,7 +491,11 @@ fn attach(host: &mut Host, sdl: sdl3::Window) -> bool {
     if host.window.is_fullscreen() {
         sdl3::video::set_hosted_fullscreen(sdl, true);
     }
-    if place(host) {
+    // A new subsurface starts above its parent, whatever a dialog or an
+    // overscan says it should be.
+    let placed = place(host);
+    let stacked = stack(host);
+    if placed || stacked {
         commit_parent(host);
     }
     true
@@ -524,6 +535,57 @@ fn follow_surface(host: &mut Host) -> bool {
     attach(host, sdl)
 }
 
+/// `ROSEMARY_HOST_OVERSCAN=0`: never reach up behind the header bar, and show
+/// the guest's own titlebar row in the canvas as before.
+fn overscan_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ROSEMARY_HOST_OVERSCAN").as_deref() != Ok("0"))
+}
+
+/// Where the window goes this turn over `canvas`, see-through included.
+///
+/// The guest asks for an overscan by being full-size-content with a
+/// transparent titlebar (`appkit::decor::hosted_overscan`). Going below the
+/// host's surface needs the window to be painted see-through first, or the
+/// canvas shows the theme's background for the frames between the two; so
+/// the window is made see-through on one turn and the overscan applied on
+/// the next. INFERRED: GTK has painted by then, as its frame clock runs in
+/// the pump in between. Going back is at once: the game above the window
+/// covers whatever the window paints.
+fn layout_for(host: &Host, child: &Child, canvas: Rect) -> Layout {
+    let requested = match overscan_enabled() {
+        true => appkit::decor::hosted_overscan(child.sdl as usize).round() as i32,
+        false => 0,
+    };
+    let revealed = host.window.header_revealed();
+    let wanted = layout(canvas, requested, revealed, DIALOG_UP.get());
+    let held = wanted.see_through && host.window.set_see_through(true);
+    let chosen = match held {
+        true => layout(canvas, 0, revealed, DIALOG_UP.get()),
+        false => wanted,
+    };
+    if !chosen.see_through {
+        host.window.set_see_through(false);
+    }
+    if chosen.overscan != child.overscan || held {
+        trace!(
+            "overscan: {} -> {} (guest asks {requested}, header revealed={revealed}, \
+             dialog_up={}, enabled={}){}; surface {:?} canvas {canvas:?}",
+            child.overscan,
+            chosen.overscan,
+            DIALOG_UP.get(),
+            overscan_enabled(),
+            if held {
+                ", held a turn for the see-through repaint"
+            } else {
+                ""
+            },
+            chosen.surface
+        );
+    }
+    chosen
+}
+
 /// Keep the window over the canvas.
 ///
 /// The position is the canvas's in the host's surface coordinates, shadow
@@ -534,15 +596,31 @@ fn follow_surface(host: &mut Host) -> bool {
 /// committed the new layout before this heard of it, so a change commits it
 /// here: asking GTK to repaint is not the same as GTK committing.
 ///
+/// With an overscan the window is that much taller than the canvas and that
+/// much higher, behind the header bar (`cordialhost::layout`); the size, the
+/// position and the stacking `stack` derives from it all change in one turn and
+/// one parent commit. The pointer needs nothing: the subsurface's own
+/// coordinates already count the hidden row, as the guest's do.
+///
 /// The first placement always sends the position, whatever the bookkeeping
 /// says: a position that was set and never committed does not display, and a
 /// canvas that happens to start where the subsurface already believes it is
 /// would otherwise never be sent at all (Cordial's `EVER_PLACED`). True when
 /// the host's surface needs a commit.
 fn place(host: &mut Host) -> bool {
-    let (Some(child), Some(rect)) = (host.child.as_mut(), host.window.canvas_rect()) else {
+    let Some(child) = host.child.as_ref() else {
+        // Nothing below the window to show through it any more.
+        host.window.set_see_through(false);
         return false;
     };
+    let Some(canvas) = host.window.canvas_rect() else {
+        return false;
+    };
+    let chosen = layout_for(host, child, canvas);
+    let Some(child) = host.child.as_mut() else {
+        return false;
+    };
+    let rect = chosen.surface;
     let first = child.placed.is_none();
     let change = rect.change_from(child.placed);
     let _commits = sdl3::compositor::guard();
@@ -554,14 +632,16 @@ fn place(host: &mut Host) -> bool {
         commit = true;
     }
     child.placed = Some(rect);
+    child.overscan = chosen.overscan;
     // The regions follow the canvas and whether a dialog is up, which does
     // not move the canvas. Sent when either differs, and committed with it.
-    let regions = (rect, DIALOG_UP.get());
+    // The canvas and not the taller surface: the hidden row is behind the
+    // header bar, whose input is the host's.
+    let regions = (canvas, DIALOG_UP.get());
     if child.regions != Some(regions) {
         trace!(
-            "regions refresh: canvas {rect:?} dialog_up={} (was {:?})",
-            regions.1,
-            child.regions
+            "regions refresh: canvas {canvas:?} dialog_up={} (was {:?})",
+            regions.1, child.regions
         );
         child.regions = Some(regions);
         host.window.refresh_regions(regions.0, regions.1);

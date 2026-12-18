@@ -174,6 +174,53 @@ pub fn corner_safe_rects(bounds: Rect, radius: i32) -> Vec<Rect> {
     ]
 }
 
+/// Where the game's surface goes over one canvas, and how it is stacked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    /// The game's surface: the canvas, reaching `overscan` further up.
+    pub surface: Rect,
+    /// How far the surface reaches up behind the header bar.
+    pub overscan: i32,
+    /// Below the host's own surface rather than above it.
+    pub below: bool,
+    /// The window paints nothing over the canvas, so a surface below it shows.
+    pub see_through: bool,
+}
+
+/// Lay the game's surface out over `canvas`.
+///
+/// `requested` is how far the program's content reaches up under a titlebar it
+/// expects to be transparent and laid over it: a Mac window that is
+/// full-size-content with a transparent titlebar, whose program draws a row of
+/// its own there and lays the rest out below it. The surface is made that much
+/// taller and moved that much up, behind the header bar, and put below the
+/// host's surface so the opaque header bar covers the row, as the titlebar
+/// does on a Mac. The canvas itself, and so the part of the game anyone sees,
+/// does not move.
+///
+/// Only while the header bar shows: with it hidden there is nothing to hide
+/// the row behind, and the surface goes back to the canvas. Never past the top
+/// of the host's surface, which the canvas's own offset bounds. A dialog puts
+/// the surface below whatever the overscan is; only an overscan makes the
+/// window see-through, because a dialog wants the game out of sight.
+pub fn layout(canvas: Rect, requested: i32, header_revealed: bool, dialog_up: bool) -> Layout {
+    let overscan = match header_revealed {
+        true => requested.clamp(0, canvas.y.max(0)),
+        false => 0,
+    };
+    Layout {
+        surface: Rect {
+            x: canvas.x,
+            y: canvas.y - overscan,
+            width: canvas.width,
+            height: canvas.height + overscan,
+        },
+        overscan,
+        below: dialog_up || overscan > 0,
+        see_through: overscan > 0,
+    }
+}
+
 /// The parts of the surface that take input as the host's own: everything
 /// outside the canvas, so a click on the canvas goes to the game's subsurface
 /// and one on the header bar to GTK. `modal` (a dialog over the canvas) gives
@@ -402,6 +449,86 @@ mod tests {
         let area: i32 = rects.iter().map(|b| b.width * b.height).sum();
         assert_eq!(rects.len(), 4);
         assert_eq!(area, 1636 * 911 - 1280 * 720);
+    }
+
+    #[test]
+    fn no_overscan_is_the_canvas_above_the_window() {
+        let canvas = r(0, 47, 1280, 720);
+        assert_eq!(
+            layout(canvas, 0, true, false),
+            Layout {
+                surface: canvas,
+                overscan: 0,
+                below: false,
+                see_through: false
+            }
+        );
+    }
+
+    #[test]
+    fn an_overscan_reaches_up_behind_the_header_bar_and_goes_below_it() {
+        // A floating window: shadow 28, header bar 47, so the canvas is at 75.
+        let canvas = r(28, 75, 1280, 720);
+        let l = layout(canvas, 28, true, false);
+        assert_eq!(l.surface, r(28, 47, 1280, 748));
+        assert_eq!(l.overscan, 28);
+        assert!(l.below && l.see_through);
+        // The canvas's own rows are the surface's last ones: nothing visible
+        // moved, and the surface is as much taller as it moved up.
+        assert_eq!(l.surface.y + l.surface.height, canvas.y + canvas.height);
+        assert_eq!(l.surface.x, canvas.x);
+    }
+
+    #[test]
+    fn a_hidden_header_bar_leaves_nothing_to_hide_behind() {
+        let canvas = r(0, 0, 3440, 1439);
+        let l = layout(canvas, 28, false, false);
+        assert_eq!(
+            (l.surface, l.overscan, l.below, l.see_through),
+            (canvas, 0, false, false)
+        );
+        // Full screen with a dialog up: below, and not see-through.
+        let l = layout(canvas, 28, false, true);
+        assert_eq!((l.surface, l.below, l.see_through), (canvas, true, false));
+    }
+
+    #[test]
+    fn a_dialog_and_an_overscan_both_put_the_surface_below() {
+        let canvas = r(0, 47, 1280, 720);
+        let dialog = layout(canvas, 0, true, true);
+        assert_eq!(
+            (dialog.surface, dialog.below, dialog.see_through),
+            (canvas, true, false)
+        );
+        let both = layout(canvas, 28, true, true);
+        assert_eq!(both.surface, r(0, 19, 1280, 748));
+        assert!(both.below && both.see_through);
+    }
+
+    #[test]
+    fn an_overscan_never_reaches_past_the_top_of_the_surface() {
+        let l = layout(r(0, 20, 640, 480), 28, true, false);
+        assert_eq!((l.surface, l.overscan), (r(0, 0, 640, 500), 20));
+        assert_eq!(layout(r(0, 47, 640, 480), -5, true, false).overscan, 0);
+    }
+
+    #[test]
+    fn the_hidden_row_is_under_the_hosts_input_and_the_canvas_is_not() {
+        // Below the host's surface, the game gets a pointer only where the
+        // host's input region leaves a hole: the canvas, and not the row
+        // behind the header bar, which the header bar keeps.
+        let canvas = r(0, 47, 1280, 720);
+        let l = layout(canvas, 28, true, false);
+        let rects = input_rects((1280, 767), canvas, false);
+        let host_takes = |px: i32, py: i32| {
+            rects
+                .iter()
+                .any(|b| px >= b.x && px < b.x + b.width && py >= b.y && py < b.y + b.height)
+        };
+        for y in l.surface.y..canvas.y {
+            assert!(host_takes(640, y), "row {y} of the hidden strip");
+        }
+        assert!(!host_takes(640, canvas.y) && !host_takes(0, 766) && !host_takes(1279, 400));
     }
 
     #[test]
