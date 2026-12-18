@@ -955,7 +955,7 @@ unsafe extern "C" fn theme_frame_titlebar_height(receiver: Id, _sel: Sel) -> CGF
         return 0.0;
     }
     let window = window_of(window);
-    crate::decor::overlaid_titlebar_height(
+    crate::decor::guest_titlebar_height(
         crate::decor::config(),
         window.style_mask & style::TITLED != 0,
         is_fullscreen(window.sdl),
@@ -2263,7 +2263,7 @@ unsafe extern "C" fn content_layout_rect(receiver: Id, _sel: Sel) -> NSRect {
     };
     let mask = window_of(receiver).style_mask;
     let covered = match mask & style::FULL_SIZE_CONTENT != 0 {
-        true => crate::decor::overlaid_titlebar_height(
+        true => crate::decor::guest_titlebar_height(
             crate::decor::config(),
             mask & style::TITLED != 0,
             is_fullscreen(window_of(receiver).sdl),
@@ -3459,10 +3459,11 @@ unsafe extern "C" fn level(receiver: Id, _sel: Sel) -> isize {
 /// flag, and one that finds it clear will not leave full screen.
 unsafe extern "C" fn style_mask(receiver: Id, _sel: Sel) -> usize {
     let window = window_of(receiver);
-    match window.fullscreen != 0 {
+    let mask = match window.fullscreen != 0 {
         true => window.style_mask | style::FULL_SCREEN,
         false => window.style_mask,
-    }
+    };
+    crate::decor::guest_titlebar().style_mask(mask)
 }
 
 unsafe extern "C" fn set_style_mask(receiver: Id, _sel: Sel, mask: usize) {
