@@ -666,6 +666,14 @@ unsafe extern "C" fn yes(_receiver: Id, _sel: Sel) -> u8 {
 
 unsafe extern "C" fn ignore_flag(_receiver: Id, _sel: Sel, _value: u8) {}
 
+/// A setter this view has no behaviour behind, taking a bitmask or enum.
+///
+/// Roblox sets the autoplay policy on its chat and in-app pages; with no
+/// method at all the first such page aborted the client on an unrecognised
+/// selector, so the setter must exist. Autoplay is not gated here, and no
+/// getter is offered, so nobody is told a restriction is in force.
+unsafe extern "C" fn ignore_word(_receiver: Id, _sel: Sel, _value: usize) {}
+
 pub fn install() {
     let configuration = configuration_class();
     crate::methods!(configuration, {
@@ -684,6 +692,9 @@ pub fn install() {
         "setApplicationNameForUserAgent:" => set_application_name, c"v24@0:8@16";
         "mediaTypesRequiringUserActionForPlayback" => media_requiring_user_action, c"Q16@0:8";
         "setMediaTypesRequiringUserActionForPlayback:" => set_media_requiring_user_action, c"v24@0:8Q16";
+        "setSuppressesIncrementalRendering:" => ignore_flag, c"v20@0:8c16";
+        "setAllowsAirPlayForMediaPlayback:" => ignore_flag, c"v20@0:8c16";
+        "setAllowsPictureInPictureMediaPlayback:" => ignore_flag, c"v20@0:8c16";
     });
 
     let controller = controller_class();
