@@ -20,6 +20,7 @@ mod pipeline;
 mod present;
 mod profile;
 mod resource;
+pub mod screenshot;
 pub mod stats;
 mod submission;
 mod swapchain;
