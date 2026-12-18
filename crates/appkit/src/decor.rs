@@ -146,6 +146,55 @@ pub fn config() -> Config {
     }
 }
 
+/// Whether this process's windows are children of a host's, which draws all
+/// the chrome: by [`embed`] or by `ROSEMARY_DECORATIONS=embedded`.
+pub(crate) fn hosted() -> bool {
+    config().decorations == Decorations::Embedded
+}
+
+/// Whether windows under `config` have chrome of this runtime's at all.
+/// Asked first by every function that reserves or draws a row, so that no
+/// style mask, title or window state can reach one under a host.
+fn draws_chrome(config: Config) -> bool {
+    config.decorations != Decorations::Embedded
+}
+
+/// `ROSEMARY_TRACE_HOST`: what a hosted window's facts were and what chrome
+/// they would have had were it this runtime's own, once per change. A titlebar
+/// seen in a hosted window that this never names a window for was not drawn
+/// by this crate.
+pub(crate) fn note_hosted(window: usize, what: &str, facts: &Facts) {
+    if !sdl3::trace_host() {
+        return;
+    }
+    let client = Config::parse(None, None);
+    let (titlebar, strip) = rows(client, facts);
+    let line = format!(
+        "{what}: window {window:#x} sdl {:#x} title {:?} titled={} panel={} full_size={} \
+         fullscreen={} shown={} titlebar_transparent={} would have had titlebar={titlebar} \
+         strip={strip}; none drawn or reserved",
+        facts.sdl,
+        facts.title,
+        facts.titled,
+        facts.panel,
+        facts.full_size,
+        facts.fullscreen,
+        facts.shown,
+        facts.titlebar_color.is_some()
+    );
+    static SEEN: Mutex<Option<HashMap<(usize, &'static str), String>>> = Mutex::new(None);
+    let what: &'static str = match what {
+        "pump" => "pump",
+        _ => "inset",
+    };
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let last = seen.get_or_insert_with(HashMap::new);
+    if last.get(&(window, what)) != Some(&line) {
+        eprintln!("rosemary: host: appkit: decor: {line}");
+        last.insert((window, what), line);
+    }
+}
+
 /// Set by [`embed`].
 static EMBEDDED: AtomicBool = AtomicBool::new(false);
 
@@ -224,7 +273,7 @@ pub(crate) fn inset_for(
     fullscreen: bool,
     full_size: bool,
 ) -> f64 {
-    match titled && !fullscreen {
+    match draws_chrome(config) && titled && !fullscreen {
         true => chrome_height(config, panel, false, full_size),
         false => 0.0,
     }
@@ -233,6 +282,9 @@ pub(crate) fn inset_for(
 /// The height of a titled window's chrome, drawn above its content or, when
 /// `revealed`, over a full-screen window.
 fn chrome_height(config: Config, panel: bool, revealed: bool, full_size: bool) -> f64 {
+    if !draws_chrome(config) {
+        return 0.0;
+    }
     let theme = theme();
     let titlebar = match config.decorations == Decorations::Client && !full_size {
         true => theme.titlebar_height,
@@ -258,7 +310,11 @@ fn strip_menus(config: Config, revealed: bool, full_size: bool) -> bool {
 /// The height of the titlebar a full-size content window's content runs
 /// under, in points: the window buttons are drawn over the content there.
 pub(crate) fn overlaid_titlebar_height(config: Config, titled: bool, fullscreen: bool) -> f64 {
-    match config.decorations == Decorations::Client && titled && !fullscreen {
+    match draws_chrome(config)
+        && config.decorations == Decorations::Client
+        && titled
+        && !fullscreen
+    {
         true => f64::from(theme().titlebar_height),
         false => 0.0,
     }
@@ -267,6 +323,9 @@ pub(crate) fn overlaid_titlebar_height(config: Config, titled: bool, fullscreen:
 /// The rows of a window's chrome drawn above its content: the titlebar's
 /// and the strip's heights.
 fn rows(config: Config, facts: &Facts) -> (f32, f32) {
+    if !draws_chrome(config) {
+        return (0.0, 0.0);
+    }
     let theme = theme();
     let inset = match facts.titled && !facts.fullscreen {
         true => chrome_height(config, facts.panel, facts.revealed, facts.full_size),
@@ -789,6 +848,12 @@ pub(crate) fn pump() {
             continue;
         };
         round_host_corners(config, &facts);
+        if !draws_chrome(config) {
+            // Never reaches the painting below, whatever the window's style:
+            // the host's header bar is the only titlebar there is.
+            note_hosted(window as usize, "pump", &facts);
+            continue;
+        }
         // A full-screen window's chrome is drawn only while it slides in, as
         // if the window were not full screen, and shown in a popup of its own.
         let revealed = facts.fullscreen && revealing == Some(window);
@@ -2404,6 +2469,27 @@ mod tests {
             assert_eq!(chrome_height(config, false, false, false), 0.0, "{menu:?}");
             assert_eq!(chrome_height(config, false, true, false), 0.0, "{menu:?}");
         }
+    }
+
+    /// The gate every row-reserving function asks first: only the embedded
+    /// configuration lacks chrome, so a hosted window cannot get a titlebar
+    /// from a style mask, a menu setting or a window state.
+    #[test]
+    fn only_the_embedded_configuration_has_no_chrome() {
+        assert!(!draws_chrome(Config::EMBEDDED));
+        assert!(draws_chrome(Config::parse(None, None)));
+        assert!(draws_chrome(Config::parse(Some("server"), None)));
+        for menu in [None, Some("titlebar"), Some("strip"), Some("global")] {
+            assert!(!draws_chrome(Config::parse(Some("embedded"), menu)));
+        }
+        let facts = Facts {
+            titled: true,
+            shown: true,
+            title: "Roblox".into(),
+            ..Facts::default()
+        };
+        assert_eq!(rows(Config::EMBEDDED, &facts), (0.0, 0.0));
+        assert!(rows(Config::parse(None, None), &facts).0 > 0.0);
     }
 
     #[test]
