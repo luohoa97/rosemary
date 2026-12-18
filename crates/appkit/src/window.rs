@@ -1144,6 +1144,14 @@ pub(crate) fn content_inset(object: Id) -> CGFloat {
 }
 
 fn inset_of(object: Id, style_mask: usize, fullscreen: bool) -> CGFloat {
+    if crate::decor::hosted()
+        && style_mask & style::TITLED != 0
+        && sdl3::trace_host()
+        && sdl3::video::is_video_thread()
+        && let Some(facts) = facts(object)
+    {
+        crate::decor::note_hosted(object as usize, "inset", &facts);
+    }
     crate::decor::inset_for(
         crate::decor::config(),
         style_mask & style::TITLED != 0,
