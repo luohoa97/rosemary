@@ -5,7 +5,8 @@
 //! that already owns a GTK 4 window on the user's display, as `rosemary`'s
 //! `host_embed` does for `ROSEMARY_HOST=cordial-adw`, can install a [`Host`]
 //! instead: each web view is then an `AdwDialog` presented over that window
-//! (`dialog.rs`), on the host's own display, and nothing is composited.
+//! (`dialog.rs`), or a modal window transient for it where libadwaita is
+//! older than 1.5, on the host's own display, and nothing is composited.
 //!
 //! This is a hook and not a dependency in the same way as
 //! `appkit::embed::install`: this crate does not know who the host is, and the
