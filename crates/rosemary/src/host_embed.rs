@@ -50,6 +50,8 @@ struct Child {
     placed: Option<Rect>,
     /// Whether SDL has taken the size.
     sizing: Sizing,
+    /// What the opaque and input regions were last made for.
+    regions: Option<(Rect, bool)>,
 }
 
 /// A host window and what is in it. The child is dropped before the window,
@@ -377,6 +379,7 @@ fn attach(host: &mut Host, sdl: sdl3::Window) -> bool {
         subsurface,
         placed: None,
         sizing: Sizing::default(),
+        regions: None,
     });
     // A window made while the host is full screen is full screen.
     if host.window.is_fullscreen() {
@@ -417,6 +420,14 @@ fn place(host: &mut Host) -> bool {
         commit = true;
     }
     child.placed = Some(rect);
+    // The regions follow the canvas and whether a dialog is up, which does
+    // not move the canvas. Sent when either differs, and committed with it.
+    let regions = (rect, DIALOG_UP.get());
+    if child.regions != Some(regions) {
+        child.regions = Some(regions);
+        host.window.refresh_regions(regions.0, regions.1);
+        commit = true;
+    }
     // Not only on a change: SDL is asked again until it reports the size.
     let size = (rect.width, rect.height);
     if child

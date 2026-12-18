@@ -110,6 +110,98 @@ impl Sizing {
     }
 }
 
+/// How far in from each edge the window's own corners are rounded:
+/// libadwaita's window radius. GTK cannot be asked, and an error is only safe
+/// one way: insetting too far costs a little blending, too little leaves black
+/// corners where the compositor was told to skip them.
+pub const WINDOW_CORNER_RADIUS: i32 = 12;
+
+/// The rectangle an opaque region covers: the window, and not its surface,
+/// which carries the client-side shadow. Declaring a shadow opaque leaves a
+/// stale halo behind a dragged window and squares its corners. `None` for a
+/// window with no size yet, which claims nothing rather than everything.
+///
+/// Adapted from Cordial's `host_window.rs` (GPL-3.0-or-later).
+pub fn opaque_bounds(window: (i32, i32), transform: (f64, f64)) -> Option<Rect> {
+    let (width, height) = window;
+    (width > 0 && height > 0).then_some(Rect {
+        x: transform.0.round() as i32,
+        y: transform.1.round() as i32,
+        width,
+        height,
+    })
+}
+
+/// `bounds` with its rounded corners left out, as two overlapping bands. One
+/// rectangle over a rounded window paints the corners black: GTK draws
+/// nothing there and the compositor, told not to blend, shows the transparent
+/// buffer as opaque black. A window too small to inset claims nothing.
+pub fn corner_safe_rects(bounds: Rect, radius: i32) -> Vec<Rect> {
+    let Rect {
+        x,
+        y,
+        width: w,
+        height: h,
+    } = bounds;
+    if radius <= 0 {
+        return vec![bounds];
+    }
+    if w <= radius * 2 || h <= radius * 2 {
+        return Vec::new();
+    }
+    vec![
+        Rect {
+            x: x + radius,
+            y,
+            width: w - radius * 2,
+            height: h,
+        },
+        Rect {
+            x,
+            y: y + radius,
+            width: w,
+            height: h - radius * 2,
+        },
+    ]
+}
+
+/// The parts of the surface that take input as the host's own: everything
+/// outside the canvas, so a click on the canvas goes to the game's subsurface
+/// and one on the header bar to GTK. `modal` (a dialog over the canvas) gives
+/// the whole surface back to GTK.
+///
+/// The surface is widened to reach the canvas if a configure has left it
+/// briefly smaller. Disjoint strips, so no region arithmetic is needed.
+pub fn input_rects(surface: (i32, i32), canvas: Rect, modal: bool) -> Vec<Rect> {
+    let w = surface.0.max(canvas.x + canvas.width);
+    let h = surface.1.max(canvas.y + canvas.height);
+    if modal {
+        return vec![Rect {
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+        }];
+    }
+    let (right, bottom) = (canvas.x + canvas.width, canvas.y + canvas.height);
+    [
+        // Above, below, then left and right of the canvas's own rows.
+        (0, 0, w, canvas.y),
+        (0, bottom, w, h - bottom),
+        (0, canvas.y, canvas.x, canvas.height),
+        (right, canvas.y, w - right, canvas.height),
+    ]
+    .into_iter()
+    .filter(|&(_, _, width, height)| width > 0 && height > 0)
+    .map(|(x, y, width, height)| Rect {
+        x,
+        y,
+        width,
+        height,
+    })
+    .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,5 +328,64 @@ mod tests {
             sizing.wants_request((641, 480), Some((100, 100))),
             "a new size, a new count"
         );
+    }
+    fn r(x: i32, y: i32, width: i32, height: i32) -> Rect {
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn the_opaque_window_is_the_window_and_not_its_shadowed_surface() {
+        // Surface 1636x911 around a 1596x871 window, as measured under sway.
+        assert_eq!(opaque_bounds((1596, 871), (20.0, 20.0)), Some(r(20, 20, 1596, 871)));
+        assert_eq!(opaque_bounds((0, 0), (20.0, 20.0)), None);
+        assert_eq!(opaque_bounds((1596, 0), (0.0, 0.0)), None);
+    }
+
+    #[test]
+    fn rounded_corners_are_left_out_of_the_opaque_rectangles() {
+        let rects = corner_safe_rects(r(20, 20, 1596, 871), 12);
+        assert_eq!(rects, vec![r(32, 20, 1572, 871), r(20, 32, 1596, 847)]);
+        // The corner square is in neither band.
+        let covered = |px: i32, py: i32| {
+            rects
+                .iter()
+                .any(|b| px >= b.x && px < b.x + b.width && py >= b.y && py < b.y + b.height)
+        };
+        assert!(!covered(20, 20) && !covered(31, 31));
+        assert!(covered(32, 20) && covered(20, 32) && covered(800, 400));
+    }
+
+    #[test]
+    fn a_window_too_small_to_inset_claims_nothing() {
+        assert!(corner_safe_rects(r(0, 0, 24, 400), 12).is_empty());
+        assert!(corner_safe_rects(r(0, 0, 400, 24), 12).is_empty());
+        assert_eq!(corner_safe_rects(r(0, 0, 400, 400), 0), vec![r(0, 0, 400, 400)]);
+    }
+
+    #[test]
+    fn input_is_everything_but_the_canvas() {
+        let rects = input_rects((1280, 767), r(0, 47, 1280, 720), false);
+        assert_eq!(rects, vec![r(0, 0, 1280, 47)]);
+        let area: i32 = rects.iter().map(|b| b.width * b.height).sum();
+        assert_eq!(area, 1280 * 767 - 1280 * 720);
+    }
+
+    #[test]
+    fn a_canvas_inside_a_shadow_leaves_four_strips() {
+        let rects = input_rects((1636, 911), r(20, 67, 1280, 720), false);
+        let area: i32 = rects.iter().map(|b| b.width * b.height).sum();
+        assert_eq!(rects.len(), 4);
+        assert_eq!(area, 1636 * 911 - 1280 * 720);
+    }
+
+    #[test]
+    fn a_dialog_takes_the_whole_surface_and_a_short_surface_is_widened() {
+        assert_eq!(input_rects((1280, 767), r(0, 47, 1280, 720), true), vec![r(0, 0, 1280, 767)]);
+        assert_eq!(input_rects((1000, 700), r(0, 47, 1280, 720), true), vec![r(0, 0, 1280, 767)]);
     }
 }

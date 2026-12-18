@@ -17,8 +17,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::dl::Ptr;
-use crate::geometry::Rect;
-use crate::gtk::{self, Api, GrapheneRect};
+use crate::geometry::{self, Rect};
+use crate::gtk::{self, Api, CairoRectInt, GrapheneRect};
 use crate::title::{APP_ID, TitleBar, window_title};
 
 /// How tall the header bar is before GTK has laid it out, so the first
@@ -270,6 +270,72 @@ impl HostWindow {
         Rect::from_bounds((bounds.x, bounds.y, bounds.width, bounds.height), (dx, dy))
     }
 
+    /// Tell the compositor which parts of the surface take input as the host's
+    /// and which it may treat as opaque. Called with every placement, since
+    /// both follow the canvas, the window size and whether a dialog is up.
+    ///
+    /// The canvas is the game's: it is out of the input region so clicks reach
+    /// the subsurface, and out of the opaque region so a canvas lowered under
+    /// a dialog shows through. An opaque region that covered it let the
+    /// compositor skip the subsurface and show the window as a flat colour.
+    /// Takes effect with the next commit of the surface.
+    ///
+    /// Adapted from Cordial's `host_window.rs` (GPL-3.0-or-later).
+    pub fn refresh_regions(&self, canvas: Rect, dialog_up: bool) {
+        let api = self.api;
+        let Some(surface) = self.surface() else {
+            return;
+        };
+        // SAFETY: a live surface and regions made and destroyed here; GDK
+        // copies what it is given.
+        unsafe {
+            let size = (
+                (api.gdk_surface_get_width)(surface),
+                (api.gdk_surface_get_height)(surface),
+            );
+            let input = self.region(&geometry::input_rects(size, canvas, dialog_up));
+            (api.gdk_surface_set_input_region)(surface, input);
+            (api.cairo_region_destroy)(input);
+
+            let (mut dx, mut dy) = (0.0_f64, 0.0_f64);
+            (api.gtk_native_get_surface_transform)(self.window, &mut dx, &mut dy);
+            let window = (
+                (api.gtk_widget_get_width)(self.window),
+                (api.gtk_widget_get_height)(self.window),
+            );
+            // Nothing opaque is claimed for a window with no size yet, and a
+            // null region says so.
+            let rects = geometry::opaque_bounds(window, (dx, dy))
+                .map(|bounds| geometry::corner_safe_rects(bounds, geometry::WINDOW_CORNER_RADIUS))
+                .unwrap_or_default();
+            if rects.is_empty() {
+                (api.gdk_surface_set_opaque_region)(surface, std::ptr::null_mut());
+            } else {
+                let opaque = self.region(&rects);
+                let hole = cairo_rect(canvas);
+                (api.cairo_region_subtract_rectangle)(opaque, &hole);
+                (api.gdk_surface_set_opaque_region)(surface, opaque);
+                (api.cairo_region_destroy)(opaque);
+            }
+        }
+    }
+
+    /// A `cairo_region_t` of the union of `rects`, for the caller to destroy.
+    ///
+    /// # Safety
+    ///
+    /// GTK is initialised.
+    unsafe fn region(&self, rects: &[Rect]) -> Ptr {
+        // SAFETY: an empty region, which `union_rectangle` fills.
+        let region = unsafe { (self.api.cairo_region_create)() };
+        for rect in rects {
+            let rect = cairo_rect(*rect);
+            // SAFETY: a live region and a rectangle on the stack.
+            unsafe { (self.api.cairo_region_union_rectangle)(region, &rect) };
+        }
+        region
+    }
+
     /// Have GTK draw the window, and so commit its surface, on its next frame.
     ///
     /// `wl_subsurface.set_position` and `place_above`/`place_below` are
@@ -358,6 +424,15 @@ impl Drop for HostWindow {
         CLOSE_REQUESTS.take(self.window as usize);
         // SAFETY: the window this made; destroying it frees its children.
         unsafe { (self.api.gtk_window_destroy)(self.window) };
+    }
+}
+
+fn cairo_rect(rect: Rect) -> CairoRectInt {
+    CairoRectInt {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
     }
 }
 
