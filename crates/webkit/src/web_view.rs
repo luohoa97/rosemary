@@ -807,16 +807,13 @@ unsafe extern "C" fn load_failed(
 
 unsafe extern "C" fn web_process_terminated(_gtk: Ptr, reason: c_int, data: Ptr) {
     eprintln!("rosemary: webkit: the web process terminated (reason {reason})");
-    let Some(view) = delegates(data as usize) else {
-        return;
-    };
-    const SELECTOR: &str = "webViewWebContentProcessDidTerminate:";
-    if engine::responds(view.navigation, SELECTOR) {
-        // SAFETY: the delegate answers the selector.
-        unsafe {
-            send!(view.navigation, "webViewWebContentProcessDidTerminate:", view.object => Id; ())
-        };
-    }
+    // A page with no web process is not coming back: close it the way
+    // `window.close()` does, so the dialog goes and the guest hears
+    // `webViewDidClose:`. Leaving it up held a dead dialog, and the guest's
+    // termination handler was followed seconds later by an abort (INFERRED
+    // link; the handler is the guest's own code).
+    // SAFETY: the signal's own arguments.
+    unsafe { page_closed(_gtk, data) };
 }
 
 /// A page asked for a new window. The UI delegate is asked for a view, as
