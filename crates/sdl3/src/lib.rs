@@ -694,6 +694,15 @@ pub fn error() -> String {
     }
 }
 
+/// `ROSEMARY_TRACE_HOST`: whether the host window's decisions are said, here
+/// the events queued into SDL on its behalf. One name for every crate that
+/// reports on the keyboard's path, so a single variable follows a key from
+/// GTK to the guest.
+pub fn trace_host() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ROSEMARY_TRACE_HOST").is_some())
+}
+
 /// What the desktop is told this program is.
 ///
 /// Every field is optional, and one left out stays unset in SDL rather than
@@ -2432,12 +2441,18 @@ pub mod video {
     /// its own `wl_keyboard` is delivering that window's keys and a host that
     /// forwards them as well would type everything twice.
     pub fn has_real_keyboard_focus(window: Window) -> bool {
+        let held = keyboard_focus();
+        !held.is_null() && held == window
+    }
+
+    /// The window SDL holds the keyboard on, or null. For
+    /// [`has_real_keyboard_focus`] and for a trace that says which it was.
+    pub fn keyboard_focus() -> Window {
         let Some(focus) = api().and_then(|api| api.SDL_GetKeyboardFocus) else {
-            return false;
+            return std::ptr::null_mut();
         };
         // SAFETY: takes no arguments and returns a window or null.
-        let held = unsafe { focus() };
-        !held.is_null() && held == window
+        unsafe { focus() }
     }
 
     /// Queue a key event for `window`, as SDL's keyboard would. For a host
@@ -2473,13 +2488,30 @@ pub mod video {
         };
         // SAFETY: a plain-data structure no larger than the union, which SDL
         // copies; SDL stamps the time.
-        unsafe { push_member(push, &e) }
+        let queued = unsafe { push_member(push, &e) };
+        if crate::trace_host() {
+            eprintln!(
+                "rosemary: host: sdl push key type={kind:#x} window_id={} scancode={scancode} \
+                 key={key:#x} mod={modifiers:#x} down={down} repeat={repeat} queued={queued}{}",
+                e.window,
+                failure(queued),
+            );
+        }
+        queued
     }
 
     /// Queue committed text for `window`, when it has asked for text. SDL
     /// copies the string.
     pub fn push_text(window: Window, text: &str) -> bool {
-        if !text_input_active(window) {
+        let active = text_input_active(window);
+        if !active {
+            if crate::trace_host() {
+                eprintln!(
+                    "rosemary: host: sdl push text {text:?} dropped: text_input_active=false \
+                     window_id={}",
+                    window_id(window)
+                );
+            }
             return false;
         }
         let Some(push) = api().and_then(|api| api.SDL_PushEvent) else {
@@ -2495,13 +2527,31 @@ pub mod video {
         };
         // SAFETY: as `push_key`; `text` outlives the call, and SDL copies the
         // string into its own storage as it queues the event.
-        unsafe { push_member(push, &e) }
+        let queued = unsafe { push_member(push, &e) };
+        if crate::trace_host() {
+            eprintln!(
+                "rosemary: host: sdl push text {:?} type={:#x} window_id={} \
+                 text_input_active=true queued={queued}{}",
+                text.to_string_lossy(),
+                event_type::TEXT_INPUT,
+                e.window,
+                failure(queued),
+            );
+        }
+        queued
     }
 
     /// Queue the input method's uncommitted text for `window`, with the
     /// cursor at `start` characters. Empty text clears it.
     pub fn push_text_editing(window: Window, text: &str, start: i32) -> bool {
         if !text_input_active(window) {
+            if crate::trace_host() {
+                eprintln!(
+                    "rosemary: host: sdl push preedit {text:?} dropped: text_input_active=false \
+                     window_id={}",
+                    window_id(window)
+                );
+            }
             return false;
         }
         let Some(push) = api().and_then(|api| api.SDL_PushEvent) else {
@@ -2518,19 +2568,46 @@ pub mod video {
             length: 0,
         };
         // SAFETY: as `push_text`.
-        unsafe { push_member(push, &e) }
+        let queued = unsafe { push_member(push, &e) };
+        if crate::trace_host() {
+            eprintln!(
+                "rosemary: host: sdl push preedit {:?} start={start} type={:#x} window_id={} \
+                 queued={queued}{}",
+                text.to_string_lossy(),
+                event_type::TEXT_EDITING,
+                e.window,
+                failure(queued),
+            );
+        }
+        queued
+    }
+
+    /// For a trace: SDL's reason, when queueing was refused.
+    fn failure(queued: bool) -> String {
+        match queued {
+            true => String::new(),
+            false => format!(" error={:?}", crate::error()),
+        }
     }
 
     /// Tell `window` it has the keyboard, or has lost it, as the host's own
     /// focus changes.
     pub fn push_focus(window: Window, gained: bool) -> bool {
-        push_window_event(
+        let queued = push_window_event(
             match gained {
                 true => event_type::WINDOW_FOCUS_GAINED,
                 false => event_type::WINDOW_FOCUS_LOST,
             },
             window,
-        )
+        );
+        if crate::trace_host() {
+            eprintln!(
+                "rosemary: host: sdl push focus gained={gained} window_id={} queued={queued}{}",
+                window_id(window),
+                failure(queued),
+            );
+        }
+        queued
     }
 
     /// Queue `member`, which is one of SDL's event structures.

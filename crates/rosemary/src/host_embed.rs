@@ -521,29 +521,95 @@ fn place(host: &mut Host) -> bool {
 fn forward_keyboard(host: &mut Host) {
     let active = host.window.is_active();
     let input = host.window.take_input();
+    if trace_on() {
+        summarise(host, active, input.len());
+    }
     let Some(child) = host.child.as_mut() else {
+        if !input.is_empty() {
+            trace!("keyboard: {} item(s) dropped: the host window has no game window", input.len());
+        }
         return;
     };
     let sdl = child.sdl;
     if child.focused != active {
         child.focused = active;
+        trace!("keyboard: tell window id {} focus gained={active}", sdl3::video::window_id(sdl));
         sdl3::video::push_focus(sdl, active);
     }
     if sdl3::video::has_real_keyboard_focus(sdl) {
+        if !input.is_empty() {
+            trace!(
+                "keyboard: {} item(s) dropped: SDL holds the keyboard on the window itself",
+                input.len()
+            );
+        }
         return;
     }
     for input in input {
-        match input {
+        let queued = match &input {
             Input::Key {
                 scancode,
                 key,
                 modifiers,
                 down,
                 repeat,
-            } => sdl3::video::push_key(sdl, scancode, key, modifiers, down, repeat),
-            Input::Text(text) => sdl3::video::push_text(sdl, &text),
-            Input::Preedit { text, cursor } => sdl3::video::push_text_editing(sdl, &text, cursor),
+            } => sdl3::video::push_key(sdl, *scancode, *key, *modifiers, *down, *repeat),
+            Input::Text(text) => sdl3::video::push_text(sdl, text),
+            Input::Preedit { text, cursor } => sdl3::video::push_text_editing(sdl, text, *cursor),
         };
+        trace!("keyboard: forwarded {input:?} -> queued={queued}");
+    }
+}
+
+/// `ROSEMARY_TRACE_HOST`: once a second, the state every decision on a key's
+/// way into the game turns on, whether or not anything was typed. A key that
+/// types nothing is one of: GTK never heard it (not active, no callback), the
+/// host dropped it (no game window, SDL's own keyboard), SDL refused it, or
+/// the program ignored it; the line says which half it died in.
+fn summarise(host: &Host, active: bool, taken: usize) {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+    thread_local! {
+        static LAST: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+    let due = LAST.with(|last| {
+        let due = last.get().is_none_or(|at| at.elapsed() >= Duration::from_secs(1));
+        if due {
+            last.set(Some(Instant::now()));
+        }
+        due
+    });
+    if !due && taken == 0 {
+        return;
+    }
+    let stats = host.window.key_stats();
+    match host.child.as_ref() {
+        Some(child) => {
+            let real = sdl3::video::keyboard_focus();
+            trace!(
+                "keyboard state: gtk_active={active} told_sdl_focused={} sdl_window_id={} \
+                 text_input_active={} has_real_keyboard_focus={} sdl_keyboard_focus_id={} \
+                 input_focus_flag={} gtk_focus_widget={} gtk_key_callbacks={} commits={} \
+                 preedits={} taken_this_turn={taken}",
+                child.focused,
+                sdl3::video::window_id(child.sdl),
+                sdl3::video::text_input_active(child.sdl),
+                sdl3::video::has_real_keyboard_focus(child.sdl),
+                match real.is_null() {
+                    true => 0,
+                    false => sdl3::video::window_id(real),
+                },
+                sdl3::video::window_flags(child.sdl) & sdl3::video::flags::INPUT_FOCUS != 0,
+                stats.has_focus_widget,
+                stats.key_events,
+                stats.commits,
+                stats.preedits,
+            );
+        }
+        None => trace!(
+            "keyboard state: gtk_active={active} no game window; gtk_key_callbacks={} taken_this_turn={taken}",
+            stats.key_events
+        ),
     }
 }
 

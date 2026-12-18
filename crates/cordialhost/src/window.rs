@@ -30,6 +30,22 @@ const HEADER_HEIGHT_HINT: c_int = 47;
 /// The most main-context iterations one [`HostWindow::pump`] runs. GTK's
 /// frame clock can keep the context permanently ready while an animation
 /// runs, and the caller is the game's event pump, which must return.
+/// `ROSEMARY_TRACE_HOST`, the same variable the program's host module reads:
+/// whether every stage of a key's way through the host is said. A key that
+/// types nothing has half a dozen places to die, none of which reports.
+fn trace_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ROSEMARY_TRACE_HOST").is_some())
+}
+
+macro_rules! trace {
+    ($($arg:tt)*) => {
+        if trace_on() {
+            eprintln!("rosemary: host: gtk: {}", format_args!($($arg)*));
+        }
+    };
+}
+
 const PUMP_ITERATIONS: u32 = 32;
 
 /// Applied to the window's own class, whatever the title bar choice: a
@@ -115,6 +131,22 @@ struct Keyboard {
     /// Hardware keycodes held, which is how a repeat is told from a press.
     held: RefCell<Vec<u32>>,
     active: Cell<bool>,
+    /// How often GTK's callbacks ran, for the trace's one-line summary: a
+    /// stage that never fires is told apart from one that fires and loses.
+    key_events: Cell<u64>,
+    commits: Cell<u64>,
+    preedits: Cell<u64>,
+}
+
+/// What GTK's keyboard callbacks have done so far, for a trace.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KeyStats {
+    /// `key-pressed` and `key-released` emissions, held or not.
+    pub key_events: u64,
+    pub commits: u64,
+    pub preedits: u64,
+    /// Whether the window has a focus widget, which GTK delivers keys to.
+    pub has_focus_widget: bool,
 }
 
 /// GTK's process-wide setup, once: the first window does it and the rest share
@@ -247,6 +279,9 @@ impl HostWindow {
             committed: RefCell::new(None),
             held: RefCell::new(Vec::new()),
             active: Cell::new(false),
+            key_events: Cell::new(0),
+            commits: Cell::new(0),
+            preedits: Cell::new(0),
         }));
         // SAFETY: GTK is initialised and `keyboard` is leaked until `Drop`,
         // which destroys the window and the context, and so every connection
@@ -428,7 +463,25 @@ impl HostWindow {
     pub fn take_input(&self) -> Vec<Input> {
         // SAFETY: made in `with_title` and freed in `Drop`.
         let keyboard = unsafe { &*self.keyboard };
-        std::mem::take(&mut *keyboard.heard.borrow_mut())
+        let heard = std::mem::take(&mut *keyboard.heard.borrow_mut());
+        if !heard.is_empty() {
+            trace!("take_input: {} item(s): {heard:?}", heard.len());
+        }
+        heard
+    }
+
+    /// The callbacks' counts, and whether the window has a focus widget.
+    pub fn key_stats(&self) -> KeyStats {
+        // SAFETY: made in `with_title` and freed in `Drop`.
+        let keyboard = unsafe { &*self.keyboard };
+        // SAFETY: a live window; null when nothing in it has the focus.
+        let focus = unsafe { (self.api.gtk_window_get_focus)(self.window) };
+        KeyStats {
+            key_events: keyboard.key_events.get(),
+            commits: keyboard.commits.get(),
+            preedits: keyboard.preedits.get(),
+            has_focus_widget: !focus.is_null(),
+        }
     }
 
     /// Whether the window has the keyboard. The input method is told as it
@@ -442,6 +495,7 @@ impl HostWindow {
             )
         };
         if keyboard.active.replace(now) != now {
+            trace!("is_active -> {now} (input method focus {})", if now { "in" } else { "out" });
             // SAFETY: a live context.
             unsafe {
                 match now {
@@ -550,6 +604,17 @@ impl Keyboard {
             gtk::connect_with(api, keys, c"key-pressed", key_pressed as Ptr, this as Ptr);
             gtk::connect_with(api, keys, c"key-released", key_released as Ptr, this as Ptr);
             (api.gtk_widget_add_controller)(window, keys);
+            // Said the instant GTK learns of it, not when the pump next looks:
+            // the poll cannot tell a window that was never active from one that
+            // was active between two pumps.
+            gtk::connect_with(
+                api,
+                window,
+                c"notify::is-active",
+                active_notified as Ptr,
+                this as Ptr,
+            );
+            trace!("key controller attached to window {window:p}, input method {context:p}");
         }
     }
 
@@ -570,6 +635,16 @@ impl Keyboard {
         };
         let texts = self.committed.borrow_mut().take().unwrap_or_default();
         let scancode = keys::scancode_from_gdk(keycode);
+        trace!(
+            "key {} keyval={keyval:#x} keycode={keycode} state={state:#x} scancode={scancode} \
+             event={} im_taken={taken} commits={texts:?}",
+            if down { "down" } else { "up" },
+            if unsafe { (api.gtk_event_controller_get_current_event)(controller) }.is_null() {
+                "null"
+            } else {
+                "present"
+            },
+        );
         let repeat = {
             let mut held = self.held.borrow_mut();
             match down {
@@ -585,6 +660,9 @@ impl Keyboard {
             }
         };
         let mut heard = self.heard.borrow_mut();
+        if taken && down && texts.is_empty() {
+            trace!("key keycode={keycode} swallowed: the input method took it and committed nothing");
+        }
         if !(taken && down && texts.is_empty()) {
             heard.push(Input::Key {
                 scancode,
@@ -608,7 +686,11 @@ unsafe extern "C" fn key_pressed(
     data: Ptr,
 ) -> c_int {
     // SAFETY: `data` is the window's `Keyboard`, which outlives the signal.
-    unsafe { (*(data as *const Keyboard)).key(controller, keyval, keycode, state, true) };
+    unsafe {
+        let keyboard = &*(data as *const Keyboard);
+        keyboard.key_events.set(keyboard.key_events.get() + 1);
+        keyboard.key(controller, keyval, keycode, state, true)
+    };
     1
 }
 
@@ -621,7 +703,11 @@ unsafe extern "C" fn key_released(
     data: Ptr,
 ) {
     // SAFETY: as `key_pressed`.
-    unsafe { (*(data as *const Keyboard)).key(controller, keyval, keycode, state, false) };
+    unsafe {
+        let keyboard = &*(data as *const Keyboard);
+        keyboard.key_events.set(keyboard.key_events.get() + 1);
+        keyboard.key(controller, keyval, keycode, state, false)
+    };
 }
 
 /// `GtkIMContext::commit`: text, composed or typed.
@@ -636,6 +722,11 @@ unsafe extern "C" fn commit(_context: Ptr, text: *const c_char, data: Ptr) {
             CStr::from_ptr(text).to_string_lossy().into_owned(),
         )
     };
+    keyboard.commits.set(keyboard.commits.get() + 1);
+    trace!(
+        "commit {text:?} ({})",
+        if keyboard.committed.borrow().is_some() { "for a key" } else { "unprompted" }
+    );
     match keyboard.committed.borrow_mut().as_mut() {
         Some(texts) => texts.push(text),
         // Not for a key: an input method's own candidate window.
@@ -667,10 +758,21 @@ unsafe extern "C" fn preedit_changed(context: Ptr, data: Ptr) {
             owned
         }
     };
+    keyboard.preedits.set(keyboard.preedits.get() + 1);
+    trace!("preedit {text:?} cursor={cursor}");
     keyboard
         .heard
         .borrow_mut()
         .push(Input::Preedit { text, cursor });
+}
+
+/// `notify::is-active` on the toplevel.
+unsafe extern "C" fn active_notified(window: Ptr, _pspec: Ptr, data: Ptr) {
+    // SAFETY: `data` as above, and the window the signal is about.
+    let keyboard = unsafe { &*(data as *const Keyboard) };
+    // SAFETY: a live window.
+    let now = unsafe { (keyboard.api.gtk_window_is_active)(window) } != 0;
+    trace!("notify::is-active: gtk_window_is_active={now}");
 }
 
 impl Drop for HostWindow {
