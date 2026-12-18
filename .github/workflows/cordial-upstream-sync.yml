@@ -46,7 +46,19 @@ jobs:
           branch="sync/upstream-$(git rev-parse --short upstream/main)"
           echo "branch=$branch" >> "$GITHUB_OUTPUT"
           git checkout -q -b "$branch"
-          if git rebase upstream/main; then
+          # A release commit only moves the version in Cargo.toml, which upstream
+          # moves too, so it conflicts on every rebase and has nothing to keep.
+          # Dropped here; the release after the merge is re-bumped by hand.
+          git rebase upstream/main || true
+          while [ -d .git/rebase-merge ] || [ -d .git/rebase-apply ]; do
+            subject=$(git log -1 --format=%s REBASE_HEAD 2>/dev/null || true)
+            if echo "$subject" | grep -qE '^rosemary: [0-9]+\.[0-9]+\.[0-9]+$'; then
+              git rebase --skip || true
+            else
+              break
+            fi
+          done
+          if [ ! -d .git/rebase-merge ] && [ ! -d .git/rebase-apply ]; then
             echo "clean=true" >> "$GITHUB_OUTPUT"
             git push --force-with-lease origin "$branch"
           else
