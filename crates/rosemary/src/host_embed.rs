@@ -166,7 +166,21 @@ fn stack(host: &mut Host) {
 
 /// Open the first host window and give SDL its connection. Runs inside the
 /// first start of video, which is the latest GTK can be first on its display.
+///
+/// Asked every time video starts, and video can start more than once: a dialog
+/// the program shows before it has a window brings it up and takes it down
+/// again. A host window made each time left a second, empty one beside the
+/// game's, so a connection already open is answered with and nothing is made.
 fn open_host() -> *mut c_void {
+    if let Some(display) = HOSTS.with(|hosts| {
+        hosts
+            .try_borrow()
+            .ok()?
+            .first()
+            .and_then(|(_, host)| host.window.wl_display())
+    }) {
+        return display;
+    }
     let window = match HostWindow::new(CANVAS_SIZE.0, CANVAS_SIZE.1) {
         Ok(window) => window,
         Err(why) => {
