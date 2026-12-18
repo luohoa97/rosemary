@@ -579,6 +579,19 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
                 key_withheld(&event);
                 return;
             }
+            // Delivered, Cmd+Q is the application menu's `-terminate:` and
+            // Cmd+W the window's `-performClose:`, and Roblox answers both with
+            // its own leave-confirmation popup. A host window quits or closes
+            // from the host instead; the release goes with the press.
+            if let Some(chord) = crate::keymap::command_chord(scancode, modifiers)
+                && crate::embed::command_key(sdl3::video::window_from_id(id), chord, down)
+            {
+                host_trace(format_args!(
+                    "key withheld: {chord:?} chord taken by the host (down={down})"
+                ));
+                key_withheld(&event);
+                return;
+            }
             let text = crate::keymap::characters(
                 scancode,
                 crate::keymap::typed_key(scancode, key, modifiers),

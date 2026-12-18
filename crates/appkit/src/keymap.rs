@@ -422,6 +422,25 @@ fn guest_modifiers(sdl_modifiers: u16) -> u16 {
     }
 }
 
+/// The quit or close chord a key press is to the guest: Q or W with Command
+/// held and nothing else but the locks, in the guest's own modifiers.
+pub fn command_chord(scancode: u32, sdl_modifiers: u16) -> Option<crate::embed::CommandChord> {
+    command_chord_of(scancode, guest_modifiers(sdl_modifiers))
+}
+
+/// `command_chord` on modifiers already in the guest's terms.
+fn command_chord_of(scancode: u32, guest: u16) -> Option<crate::embed::CommandChord> {
+    use crate::embed::CommandChord;
+    if guest & keymod::GUI == 0 || guest & (keymod::CTRL | keymod::ALT | keymod::SHIFT) != 0 {
+        return None;
+    }
+    match scancode {
+        scancode::Q => Some(CommandChord::Quit),
+        scancode::W => Some(CommandChord::Close),
+        _ => None,
+    }
+}
+
 /// Each held Control reported as the Command on the same side.
 fn control_as_command(sdl_modifiers: u16) -> u16 {
     let ctrl = sdl_modifiers & keymod::CTRL;
@@ -717,6 +736,42 @@ pub fn characters(code: u32, keycode: u32) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn command_q_and_command_w_are_the_quit_and_close_chords() {
+        use crate::embed::CommandChord;
+        assert_eq!(
+            super::command_chord_of(scancode::Q, keymod::LGUI),
+            Some(CommandChord::Quit)
+        );
+        assert_eq!(
+            super::command_chord_of(scancode::W, keymod::RGUI),
+            Some(CommandChord::Close)
+        );
+        assert_eq!(
+            super::command_chord_of(scancode::Q, keymod::LGUI | keymod::CAPS | keymod::NUM),
+            Some(CommandChord::Quit)
+        );
+        assert_eq!(
+            super::command_chord_of(scancode::Q, 0),
+            None,
+            "a bare Q is the game's"
+        );
+        assert_eq!(
+            super::command_chord_of(scancode::Q, keymod::LCTRL),
+            None,
+            "Control is not Command"
+        );
+        assert_eq!(
+            super::command_chord_of(scancode::Q, keymod::LGUI | keymod::LSHIFT),
+            None
+        );
+        assert_eq!(
+            super::command_chord_of(scancode::Q, keymod::LGUI | keymod::LALT),
+            None
+        );
+        assert_eq!(super::command_chord_of(scancode::E, keymod::LGUI), None);
+    }
+
     use super::*;
 
     fn edit() -> u64 {

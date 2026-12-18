@@ -36,6 +36,21 @@ pub struct Embedder {
     /// Make a window the host holds full screen, or take it back. `None` when
     /// it does not hold it. `Some(false)` is a request it could not make.
     pub fullscreen: fn(window: sdl3::Window, on: bool) -> Option<bool>,
+    /// The guest was about to be sent Cmd+Q or Cmd+W at `window`, pressed or
+    /// (`down` false) let go. True when the host takes it, and the key is not
+    /// delivered: asked through the
+    /// program, a quit or close brings up the program's own confirmation
+    /// (Roblox's leave popup), where the host wants the quit to be its own.
+    pub command_key: fn(window: sdl3::Window, chord: CommandChord, down: bool) -> bool,
+}
+
+/// A Command chord that quits or closes, as the guest would read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandChord {
+    /// Cmd+Q, the application menu's Quit.
+    Quit,
+    /// Cmd+W, the window's Close.
+    Close,
 }
 
 static EMBEDDER: OnceLock<Embedder> = OnceLock::new();
@@ -129,6 +144,15 @@ pub(crate) fn retitle(window: sdl3::Window, title: &str) {
         && (embedder.hosts)(window)
     {
         (embedder.retitle)(window, title);
+    }
+}
+
+/// Offer a Command chord to the host before the guest sees it: true when the
+/// host took it and the key is to be withheld.
+pub(crate) fn command_key(window: sdl3::Window, chord: CommandChord, down: bool) -> bool {
+    match EMBEDDER.get() {
+        Some(embedder) if (embedder.hosts)(window) => (embedder.command_key)(window, chord, down),
+        _ => false,
     }
 }
 

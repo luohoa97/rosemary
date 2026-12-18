@@ -12,8 +12,12 @@
 //! carries the game's title; the others take their titles from the program. A
 //! window the runtime remakes (a guest asking for OpenGL) is a new SDL window
 //! for the same `NSWindow`, and takes the old one's place in its host window.
-//! Closing a host window asks its program window to close and nothing else;
-//! the process ends when the last host window is closed. Dialogs, panels and
+//! Closing the game's host window, or Ctrl+Q, ends the program from the host:
+//! it is told it is terminating and is not asked, because asking is what
+//! brings up Roblox's leave-confirmation popup (`cordialhost::quit`;
+//! `ROSEMARY_HOST_QUIT=guest` asks it, as before). Closing another host window
+//! asks its program window to close and nothing else; the process ends when
+//! the last host window is closed. Dialogs, panels and
 //! popups are ordinary SDL windows. See `cordialhost::Registry` for the rules.
 //!
 //! Full screen is the host window's: the program asking for it, or the
@@ -32,9 +36,10 @@ use std::ffi::{CStr, c_void};
 use std::sync::Mutex;
 use std::thread::ThreadId;
 
+use appkit::embed::CommandChord;
 use cordialhost::{
-    Close, HostId, HostWindow, Input, Layout, Rect, Registry, Sizing, Slot, Subsurface, layout,
-    window_title,
+    Close, HostId, HostWindow, Input, Layout, QuitMode, Rect, Registry, Sizing, Slot, Subsurface,
+    layout, window_title,
 };
 
 /// What selects this host. The one accepted value names Cordial's.
@@ -159,6 +164,7 @@ fn enable() {
         hosts,
         retitle,
         fullscreen,
+        command_key,
     });
     appkit::event::add_pump_hook(pump);
     crate::host_pointer::install();
@@ -761,19 +767,125 @@ fn summarise(host: &Host, active: bool, taken: usize) {
     }
 }
 
+/// Command chords the program's side kept from it, for the next pump: which
+/// window they were typed at, by address, and which chord. A lock rather than
+/// a thread-local because appkit offers them from its event dispatch, which is
+/// not promised to be on the thread that pumps.
+static COMMAND_CHORDS: Mutex<Vec<(usize, CommandChord)>> = Mutex::new(Vec::new());
+
+/// `Embedder::command_key`: under `QuitMode::Host`, Cmd+Q and Cmd+W at a
+/// hosted window are the host's, and are acted on at the next pump.
+fn command_key(window: sdl3::Window, chord: CommandChord, down: bool) -> bool {
+    if QuitMode::current() == QuitMode::Guest {
+        return false;
+    }
+    if down {
+        COMMAND_CHORDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((window as usize, chord));
+    }
+    true
+}
+
+/// How long the program has to finish terminating once the host has told it
+/// to, before the process ends without it. Its `-applicationWillTerminate:`
+/// is Roblox's code: a quit the user asked for must not wait on it for ever.
+const QUIT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// End the program from the host. Outside every borrow of `HOSTS`, because the
+/// program's own `-applicationWillTerminate:` may close windows and reach the
+/// embedder's callbacks.
+fn quit(source: &str) -> ! {
+    trace!("quit: {source}");
+    let _ = std::thread::Builder::new()
+        .name("host-quit-grace".into())
+        .spawn(|| {
+            std::thread::sleep(QUIT_GRACE);
+            eprintln!(
+                "rosemary: host: quit: the program had not finished terminating after {}s; \
+                 exiting without it",
+                QUIT_GRACE.as_secs()
+            );
+            // SAFETY: ends the process; nothing after it runs.
+            unsafe { libc::_exit(0) }
+        });
+    trace!("quit: giving the pointer back");
+    crate::host_pointer::exit();
+    appkit::application::terminate_from_host()
+}
+
+/// What a close of host window `id`, from `source`, leaves the pump to do.
+enum Closed {
+    /// Carry on with the window.
+    Keep,
+    /// The window is gone; skip the rest of its turn.
+    Gone,
+    /// End the program, once out of the borrow.
+    Quit(&'static str),
+}
+
+fn close_host(hosts: &mut Vec<(HostId, Host)>, id: HostId, source: &'static str) -> Closed {
+    let close = REGISTRY.with(|registry| registry.borrow().close(id, QuitMode::current()));
+    trace!("close of host window {id:?} from {source}: {close:?}");
+    match close {
+        Some(Close::Ask(sdl)) => {
+            sdl3::video::request_window_close(sdl as sdl3::Window);
+            Closed::Keep
+        }
+        // Nothing of the program's is in it to be asked.
+        Some(Close::Destroy) => {
+            REGISTRY.with(|registry| registry.borrow_mut().remove(id));
+            hosts.retain(|(host, _)| *host != id);
+            Closed::Gone
+        }
+        Some(Close::Quit) => Closed::Quit(source),
+        Some(Close::Exit) | None => {
+            crate::host_pointer::exit();
+            std::process::exit(0)
+        }
+    }
+}
+
 /// One turn of the host's own event loop, with the program's pump.
 fn pump() {
+    if let Some(source) = pump_hosts() {
+        quit(source);
+    }
+}
+
+/// The turn itself; what to quit for, if the user quit.
+fn pump_hosts() -> Option<&'static str> {
     HOSTS.with(|hosts| {
         // Held already when the pump is reached from inside `adopt`.
         let Ok(mut hosts) = hosts.try_borrow_mut() else {
-            return;
+            return None;
         };
         // GTK's main context is the process's, whichever window the events
         // are for.
         let Some((_, first)) = hosts.first() else {
-            return;
+            return None;
         };
         first.window.pump();
+
+        if HostWindow::take_quit_request() {
+            return Some("ctrl+q");
+        }
+        let chords = std::mem::take(&mut *COMMAND_CHORDS.lock().unwrap_or_else(|e| e.into_inner()));
+        for (window, chord) in chords {
+            match chord {
+                CommandChord::Quit => return Some("cmd+q key swallowed"),
+                CommandChord::Close => {
+                    let id = REGISTRY.with(|registry| registry.borrow().host_of(window));
+                    if let Some(id) = id
+                        && let Closed::Quit(source) =
+                            close_host(&mut hosts, id, "cmd+w key swallowed")
+                    {
+                        return Some(source);
+                    }
+                }
+            }
+        }
 
         // SDL destroyed a window, as one being closed is: its subsurface would
         // be on a surface that no longer exists. A window that was remade was
@@ -806,20 +918,10 @@ fn pump() {
                 commit_parent(host);
             }
             if host.window.take_close_request() {
-                match REGISTRY.with(|registry| registry.borrow().close(id)) {
-                    Some(Close::Ask(sdl)) => {
-                        sdl3::video::request_window_close(sdl as sdl3::Window);
-                    }
-                    // Nothing of the program's is in it to be asked.
-                    Some(Close::Destroy) => {
-                        REGISTRY.with(|registry| registry.borrow_mut().remove(id));
-                        hosts.retain(|(host, _)| *host != id);
-                        continue;
-                    }
-                    Some(Close::Exit) | None => {
-                        crate::host_pointer::exit();
-                        std::process::exit(0)
-                    }
+                match close_host(&mut hosts, id, "header close") {
+                    Closed::Keep => {}
+                    Closed::Gone => continue,
+                    Closed::Quit(source) => return Some(source),
                 }
             }
             if let Some(host) = host_mut(&mut hosts, id) {
@@ -845,7 +947,8 @@ fn pump() {
             .collect();
         let display = hosts.first().and_then(|(_, host)| host.window.wl_display());
         crate::host_pointer::pump(display, targets);
-    });
+        None
+    })
 }
 
 #[cfg(test)]

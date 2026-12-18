@@ -18,11 +18,13 @@
 
 mod geometry;
 mod keys;
+pub mod quit;
 mod registry;
 mod title;
 
 pub use geometry::{Change, Layout, Rect, Sizing, layout};
 pub use keys::Input;
+pub use quit::QuitMode;
 pub use registry::{Close, HostId, Key, Reaped, Registry, Slot};
 pub use title::{APP_ID, TITLE_BAR_ENV, TITLE_ENV, TitleBar, window_title};
 
