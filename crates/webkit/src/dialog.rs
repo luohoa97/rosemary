@@ -4,8 +4,9 @@
 //! GPL-3.0-or-later, same author): a header bar showing the page's host, the
 //! web view as the toolbar view's content, and a dialog of the size the page
 //! was given. Libadwaita is opened by soname when the first dialog is wanted,
-//! as `cordialhost` opens it, so this crate gains no link-time dependency and
-//! a system without libadwaita 1.5 loses only this path.
+//! as `cordialhost` opens it, so this crate gains no link-time dependency.
+//! A system without libadwaita 1.5 gets a modal `GtkWindow` transient for the
+//! host window instead, which closes and tells the guest the same way.
 //!
 //! GTK objects are not thread safe: everything here runs on the thread the
 //! host's GTK runs on, which `host::Parent::OtherThread` guards.
@@ -50,9 +51,6 @@ api! {
     adw_header_bar_set_title_widget: fn(Ptr, Ptr);
     adw_window_title_new: fn(*const c_char, *const c_char) -> Ptr;
     adw_window_title_set_title: fn(Ptr, *const c_char);
-    gtk_widget_get_parent: fn(Ptr) -> Ptr;
-    gtk_widget_set_hexpand: fn(Ptr, c_int);
-    gtk_widget_set_vexpand: fn(Ptr, c_int);
 }
 
 /// # Safety
@@ -102,7 +100,9 @@ fn adw() -> Result<&'static Adw, String> {
 /// Where web views are shown when they are dialogs.
 pub struct Dialogs {
     pub host: &'static Host,
-    pub adw: &'static Adw,
+    /// `None` where libadwaita is older than 1.5 or absent: each view is then
+    /// a modal `GtkWindow` of its own, transient for the host window.
+    pub adw: Option<&'static Adw>,
 }
 
 impl Dialogs {
@@ -117,7 +117,21 @@ impl Dialogs {
             Parent::OtherThread => Err(
                 "the host window belongs to another thread, and GTK is on its display".to_string(),
             ),
-            Parent::Window(_) => Ok(Some(Dialogs { host, adw: adw()? })),
+            Parent::Window(_) => {
+                // This used to be `adw()?`, which failed the whole engine on
+                // a libadwaita without `AdwDialog`: the private compositor is
+                // no way out once GTK is on the host's display, so the guest
+                // got no web views at all, login page included. A plain window
+                // over the host window is worse looking and still works.
+                let adw = adw()
+                    .map_err(|why| {
+                        eprintln!(
+                            "rosemary: webkit: {why}; web views are windows over the host window"
+                        )
+                    })
+                    .ok();
+                Ok(Some(Dialogs { host, adw }))
+            }
         }
     }
 }
@@ -125,9 +139,14 @@ impl Dialogs {
 /// What a view holds while its dialog is up. Both are references this owns.
 #[derive(Clone, Copy)]
 pub struct Shown {
+    /// The `AdwDialog`, or the `GtkWindow` standing in for one.
     pub dialog: usize,
-    /// The `AdwWindowTitle` in the header bar, which says whose page it is.
+    /// The `AdwWindowTitle` in the header bar, which says whose page it is;
+    /// zero for a window, whose title GTK's own header bar shows.
     pub title: usize,
+    /// A `GtkWindow` of its own rather than an `AdwDialog`. It is a surface
+    /// of its own as well, so the host's canvas need not be lowered for it.
+    pub windowed: bool,
 }
 
 /// How big a dialog is when nothing says: Cordial's own web window.

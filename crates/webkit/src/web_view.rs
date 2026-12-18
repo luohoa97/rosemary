@@ -10,7 +10,7 @@ use objc::object::Id;
 use objc::sel::Sel;
 
 use crate::compositor::{Command, Event, Monitor};
-use crate::dialog::{self, Dialogs, Shown, Stacking, Step};
+use crate::dialog::{self, Adw, Dialogs, Shown, Stacking, Step};
 use crate::engine::{self, Block, Engine, HostBlock};
 use crate::gtk::{self, Ptr};
 use crate::host::Parent;
@@ -1169,44 +1169,29 @@ fn present_dialog(engine: &Engine, dialogs: &Dialogs, id: usize, gtk: Ptr, size:
     let Parent::Window(parent) = (dialogs.host.parent)() else {
         return;
     };
-    let (api, adw) = (engine.api, dialogs.adw);
+    let api = engine.api;
     // SAFETY: a live view.
-    if !unsafe { (adw.gtk_widget_get_parent)(gtk) }.is_null() {
+    if !unsafe { (api.gtk_widget_get_parent)(gtk) }.is_null() {
         // The last dialog is still animating away with the view in it: a
         // widget has one parent. Tried again next turn.
         return;
     }
+    // SAFETY: a live view.
+    let uri = unsafe { gtk::text((api.webkit_web_view_get_uri)(gtk)) };
+    let title = gtk::c_string(&policy::title_for(&uri));
     // SAFETY: GTK is on this thread (`Parent::Window` says so); every object
     // made here is owned by the one that holds it, as in Cordial's own web
-    // window, and the two this keeps are referenced for it.
-    let shown = unsafe {
-        let dialog = (adw.adw_dialog_new)();
-        if dialog.is_null() {
-            return;
+    // window, and the ones this keeps are referenced for it.
+    let made = unsafe {
+        (api.gtk_widget_set_hexpand)(gtk, 1);
+        (api.gtk_widget_set_vexpand)(gtk, 1);
+        match dialogs.adw {
+            Some(adw) => make_dialog(engine, adw, id, gtk, &title, size),
+            None => make_dialog_window(engine, id, gtk, &title, size, parent),
         }
-        // Floating until sunk, and the host window's reference alone would
-        // leave this holding a dead pointer when the user closes it.
-        (api.g_object_ref_sink)(dialog);
-        let uri = gtk::text((api.webkit_web_view_get_uri)(gtk));
-        let title = gtk::c_string(&policy::title_for(&uri));
-        let heading = (adw.adw_window_title_new)(title.as_ptr(), c"".as_ptr());
-        (api.g_object_ref)(heading);
-        let header = (adw.adw_header_bar_new)();
-        (adw.adw_header_bar_set_title_widget)(header, heading);
-        let toolbar = (adw.adw_toolbar_view_new)();
-        (adw.adw_toolbar_view_add_top_bar)(toolbar, header);
-        (adw.gtk_widget_set_hexpand)(gtk, 1);
-        (adw.gtk_widget_set_vexpand)(gtk, 1);
-        (adw.adw_toolbar_view_set_content)(toolbar, gtk);
-        (adw.adw_dialog_set_child)(dialog, toolbar);
-        (adw.adw_dialog_set_title)(dialog, title.as_ptr());
-        (adw.adw_dialog_set_content_width)(dialog, size.0);
-        (adw.adw_dialog_set_content_height)(dialog, size.1);
-        connect(engine, dialog, c"closed", dialog_closed as *const (), id);
-        Shown {
-            dialog: dialog as usize,
-            title: heading as usize,
-        }
+    };
+    let Some(shown) = made else {
+        return;
     };
     if with_view(id, |v| v.dialog = Some(shown)).is_none() {
         release_dialog(engine, id, shown);
@@ -1214,14 +1199,107 @@ fn present_dialog(engine: &Engine, dialogs: &Dialogs, id: usize, gtk: Ptr, size:
     }
     // SAFETY: the dialog just made and the host's widget.
     unsafe {
-        (adw.adw_dialog_present)(shown.dialog as Ptr, parent);
+        match dialogs.adw {
+            Some(adw) if !shown.windowed => (adw.adw_dialog_present)(shown.dialog as Ptr, parent),
+            _ => (api.gtk_window_present)(shown.dialog as Ptr),
+        }
         (api.gtk_widget_grab_focus)(gtk);
     }
     if engine::tracing() {
-        eprintln!("rosemary: webkit: view {id}: dialog presented");
+        eprintln!(
+            "rosemary: webkit: view {id}: {} presented",
+            if shown.windowed { "window" } else { "dialog" }
+        );
     }
-    if let Some(open) = STACK.with(|stack| stack.borrow_mut().opened()) {
+    if !shown.windowed
+        && let Some(open) = STACK.with(|stack| stack.borrow_mut().opened())
+    {
         (dialogs.host.dialogs_open)(open);
+    }
+}
+
+/// An `AdwDialog` with a header bar over `gtk`.
+///
+/// # Safety
+///
+/// GTK is on this thread and `gtk` is a live view with no parent.
+unsafe fn make_dialog(
+    engine: &Engine,
+    adw: &Adw,
+    id: usize,
+    gtk: Ptr,
+    title: &std::ffi::CStr,
+    size: (c_int, c_int),
+) -> Option<Shown> {
+    let api = engine.api;
+    unsafe {
+        let dialog = (adw.adw_dialog_new)();
+        if dialog.is_null() {
+            return None;
+        }
+        // Floating until sunk, and the host window's reference alone would
+        // leave this holding a dead pointer when the user closes it.
+        (api.g_object_ref_sink)(dialog);
+        let heading = (adw.adw_window_title_new)(title.as_ptr(), c"".as_ptr());
+        (api.g_object_ref)(heading);
+        let header = (adw.adw_header_bar_new)();
+        (adw.adw_header_bar_set_title_widget)(header, heading);
+        let toolbar = (adw.adw_toolbar_view_new)();
+        (adw.adw_toolbar_view_add_top_bar)(toolbar, header);
+        (adw.adw_toolbar_view_set_content)(toolbar, gtk);
+        (adw.adw_dialog_set_child)(dialog, toolbar);
+        (adw.adw_dialog_set_title)(dialog, title.as_ptr());
+        (adw.adw_dialog_set_content_width)(dialog, size.0);
+        (adw.adw_dialog_set_content_height)(dialog, size.1);
+        connect(engine, dialog, c"closed", dialog_closed as *const (), id);
+        Some(Shown {
+            dialog: dialog as usize,
+            title: heading as usize,
+            windowed: false,
+        })
+    }
+}
+
+/// Without `AdwDialog`: a modal window of GTK's own, transient for the host
+/// window so the compositor keeps it over the game and closes it with it.
+/// Its close button and the host going away both end in `destroy`, which is
+/// the one signal both reach, as `closed` is for a dialog.
+///
+/// # Safety
+///
+/// As `make_dialog`; `parent` is the host's widget.
+unsafe fn make_dialog_window(
+    engine: &Engine,
+    id: usize,
+    gtk: Ptr,
+    title: &std::ffi::CStr,
+    size: (c_int, c_int),
+    parent: Ptr,
+) -> Option<Shown> {
+    let api = engine.api;
+    unsafe {
+        let window = (api.gtk_window_new)();
+        if window.is_null() {
+            return None;
+        }
+        // GTK's toplevel list owns the window until it is destroyed; this
+        // reference keeps the pointer good until `drop_dialog` lets it go.
+        (api.g_object_ref)(window);
+        (api.gtk_window_set_title)(window, title.as_ptr());
+        let root = (api.gtk_widget_get_root)(parent);
+        if !root.is_null() {
+            (api.gtk_window_set_transient_for)(window, root);
+        }
+        (api.gtk_window_set_modal)(window, 1);
+        (api.gtk_window_set_destroy_with_parent)(window, 1);
+        (api.gtk_window_set_default_size)(window, size.0, size.1);
+        (api.gtk_window_set_child)(window, gtk);
+        connect(engine, window, c"destroy", dialog_closed as *const (), id);
+        Some(Shown {
+            dialog: window as usize,
+            title: 0,
+            windowed: true,
+        })
     }
 }
 
@@ -1244,7 +1322,10 @@ fn release_dialog(engine: &Engine, id: usize, shown: Shown) {
             std::ptr::null_mut(),
             id as Ptr,
         );
-        (dialogs.adw.adw_dialog_force_close)(shown.dialog as Ptr);
+        match dialogs.adw {
+            Some(adw) if !shown.windowed => (adw.adw_dialog_force_close)(shown.dialog as Ptr),
+            _ => (api.gtk_window_destroy)(shown.dialog as Ptr),
+        }
     }
     drop_dialog(engine, shown);
 }
@@ -1253,6 +1334,10 @@ fn release_dialog(engine: &Engine, id: usize, shown: Shown) {
 fn drop_dialog(engine: &Engine, shown: Shown) {
     engine::unref(engine.api, shown.title);
     engine::unref(engine.api, shown.dialog);
+    if shown.windowed {
+        // Never counted: the host's canvas was not lowered for it.
+        return;
+    }
     if let (Some(dialogs), Some(open)) = (
         &engine.dialogs,
         STACK.with(|stack| stack.borrow_mut().closed()),
@@ -1330,8 +1415,13 @@ fn retitle(id: usize, gtk: Ptr) {
     unsafe {
         let uri = gtk::text((engine.api.webkit_web_view_get_uri)(gtk));
         let title = gtk::c_string(&policy::title_for(&uri));
-        (dialogs.adw.adw_window_title_set_title)(shown.title as Ptr, title.as_ptr());
-        (dialogs.adw.adw_dialog_set_title)(shown.dialog as Ptr, title.as_ptr());
+        match dialogs.adw {
+            Some(adw) if !shown.windowed => {
+                (adw.adw_window_title_set_title)(shown.title as Ptr, title.as_ptr());
+                (adw.adw_dialog_set_title)(shown.dialog as Ptr, title.as_ptr());
+            }
+            _ => (engine.api.gtk_window_set_title)(shown.dialog as Ptr, title.as_ptr()),
+        }
     }
 }
 

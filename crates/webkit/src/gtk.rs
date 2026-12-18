@@ -94,6 +94,14 @@ api! {
     gtk_window_set_default_size: fn(Ptr, c_int, c_int);
     gtk_window_present: fn(Ptr);
     gtk_window_destroy: fn(Ptr);
+    gtk_window_set_title: fn(Ptr, *const c_char);
+    gtk_window_set_transient_for: fn(Ptr, Ptr);
+    gtk_window_set_modal: fn(Ptr, c_int);
+    gtk_window_set_destroy_with_parent: fn(Ptr, c_int);
+    gtk_widget_get_root: fn(Ptr) -> Ptr;
+    gtk_widget_get_parent: fn(Ptr) -> Ptr;
+    gtk_widget_set_hexpand: fn(Ptr, c_int);
+    gtk_widget_set_vexpand: fn(Ptr, c_int);
     gtk_widget_realize: fn(Ptr);
     gtk_widget_grab_focus: fn(Ptr) -> c_int;
     gtk_widget_add_css_class: fn(Ptr, *const c_char);
