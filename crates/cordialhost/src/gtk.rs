@@ -73,6 +73,7 @@ api! {
     gtk_widget_add_css_class: fn(Ptr, *const c_char);
     gtk_widget_set_hexpand: fn(Ptr, c_int);
     gtk_widget_set_vexpand: fn(Ptr, c_int);
+    gtk_widget_queue_draw: fn(Ptr);
     gtk_widget_compute_bounds: fn(Ptr, Ptr, *mut GrapheneRect) -> c_int;
     gtk_native_get_surface: fn(Ptr) -> Ptr;
     gtk_native_get_surface_transform: fn(Ptr, *mut f64, *mut f64);
