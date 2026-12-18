@@ -549,10 +549,16 @@ fn say_no_tray() {
     });
 }
 
+/// `ROSEMARY_TRAY=none` keeps every status item out of the desktop's tray, for
+/// a launcher that draws its own window and wants no extra icon.
+fn tray_disabled() -> bool {
+    std::env::var_os("ROSEMARY_TRAY").is_some_and(|v| v == "none")
+}
+
 /// Bring one item's tray up to date with the item.
 fn refresh(object: Id) {
     let item = item_of(object);
-    if item.visible == 0 {
+    if item.visible == 0 || tray_disabled() {
         return;
     }
     let image = send_id(item.button, "image");
