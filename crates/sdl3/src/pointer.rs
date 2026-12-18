@@ -35,6 +35,12 @@ struct Pin {
 /// already there, or either it or the point is off the window, where no
 /// compositor will put a pointer.
 pub fn warp(window: Window, x: f32, y: f32) -> Option<(f32, f32)> {
+    // A window whose pointer the host captures: the lock holds the cursor,
+    // and lifting relative mode around a momentary lock of SDL's own pointer
+    // is what left SDL's motion dead under a GTK host on mutter.
+    if crate::hosted_pointer::absorbs_warp(window, (x, y)) {
+        return None;
+    }
     let (_, surface) = video::wayland_surface(window)?;
     if !inside(window, (x, y)) {
         return None;
@@ -64,6 +70,13 @@ pub fn warp(window: Window, x: f32, y: f32) -> Option<(f32, f32)> {
 /// Keep `window`'s pointer at `at`, in window coordinates, each time it
 /// comes onto the window, or stop for `None`. Applied by [`service`].
 pub fn pin(window: Window, at: Option<(f32, f32)>) {
+    // The host's lock is persistent and holds the cursor where it engages;
+    // a pin would warp through SDL's own pointer, which is not the one GTK's
+    // cursor belongs to.
+    if crate::hosted_pointer::hosts(window) {
+        forget(window);
+        return;
+    }
     let Some(at) = at.filter(|at| inside(window, *at)) else {
         forget(window);
         return;
