@@ -44,7 +44,13 @@ pub struct Registry {
 pub enum Slot {
     /// A host window with nothing in it.
     Reuse(HostId),
-    /// There is none: make a window.
+    /// The game's host window, which still holds the program window `.1`: a
+    /// new titled window takes its place there. A teleport makes the next
+    /// game window before it closes the last, so the host is occupied when
+    /// the new one asks, and a window of its own for it was a second
+    /// toplevel beside the first, with the input on neither.
+    Take(HostId, Key),
+    /// There is no game host window: make one.
     Create,
 }
 
@@ -89,12 +95,17 @@ impl Registry {
     }
 
     /// Where a new window goes: an empty host window if there is one, which
-    /// is the first window's, waiting.
+    /// is the first window's, waiting; failing that the game's, taken over
+    /// from the window in it. One host window per process.
     pub fn plan_adopt(&self) -> Slot {
+        if let Some(entry) = self.entries.iter().find(|entry| entry.sdl.is_none()) {
+            return Slot::Reuse(entry.id);
+        }
         self.entries
             .iter()
-            .find(|entry| entry.sdl.is_none())
-            .map_or(Slot::Create, |entry| Slot::Reuse(entry.id))
+            .find(|entry| entry.game)
+            .and_then(|entry| entry.sdl.map(|old| Slot::Take(entry.id, old)))
+            .unwrap_or(Slot::Create)
     }
 
     pub fn bind(&mut self, id: HostId, sdl: Key) {
@@ -214,14 +225,22 @@ mod tests {
     }
 
     #[test]
-    fn the_first_window_goes_in_the_host_that_was_waiting_and_the_next_gets_its_own() {
+    fn the_first_window_goes_in_the_host_that_was_waiting_and_the_next_takes_its_place() {
         let (mut registry, game) = with_game();
         assert_eq!(registry.host_of(A), Some(game));
+        assert_eq!(registry.plan_adopt(), Slot::Take(game, A));
+        assert_eq!(registry.replace(A, B), Some(game));
+        assert_eq!(registry.host_of(B), Some(game));
+        assert_eq!(registry.host_of(A), None);
+    }
+
+    #[test]
+    fn a_registry_with_no_game_host_makes_one() {
+        let mut registry = Registry::new();
         assert_eq!(registry.plan_adopt(), Slot::Create);
-        let second = registry.add_host(false);
-        registry.bind(second, B);
-        assert_eq!(registry.host_of(B), Some(second));
-        assert_ne!(second, game);
+        let other = registry.add_host(false);
+        registry.bind(other, A);
+        assert_eq!(registry.plan_adopt(), Slot::Create);
     }
 
     #[test]
@@ -230,7 +249,7 @@ mod tests {
         assert_eq!(registry.replace(A, B), Some(game));
         assert_eq!(registry.host_of(A), None, "the old window is nobody's");
         assert_eq!(registry.host_of(B), Some(game));
-        assert_eq!(registry.plan_adopt(), Slot::Create, "no host window opened");
+        assert_eq!(registry.plan_adopt(), Slot::Take(game, B));
     }
 
     #[test]
