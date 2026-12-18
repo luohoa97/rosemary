@@ -2,8 +2,8 @@ use foundation::geometry::NSPoint;
 use objc::object::Id;
 use sdl3::keycodes::{keymod, scancode};
 
-use crate::scrollphase::{self, Phases};
 use crate::nsevent::{self, Fields, kind, phase};
+use crate::scrollphase::{self, Phases};
 use crate::window;
 
 /// Drain SDL's queue once, delivering what this tree can deliver.
@@ -857,6 +857,12 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             inverted,
         } => {
             let at = *POINTER.lock().unwrap_or_else(|e| e.into_inner());
+            if tracing() {
+                eprintln!(
+                    "rosemary: appkit: wheel from SDL x={x} y={y} precise={precise} \
+                     inverted={inverted} pointer={at:?}"
+                );
+            }
             if !mouse_inside_logical_window(id, at.0, at.1) {
                 return;
             }
@@ -864,7 +870,8 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
                 // A stepped wheel has no phases of its own, and closes a
                 // touchpad gesture that was still open.
                 end_scroll();
-                scroll(id, x, y, false, inverted, 0, None);
+                let scale = *WHEEL_SCALE;
+                scroll(id, x * scale, y * scale, false, inverted, 0, None);
                 return;
             }
             let (dx, dy) = (
@@ -1219,6 +1226,23 @@ pub(crate) fn base_height(window: Id) -> f64 {
     height + window::content_inset(window)
 }
 
+/// Lines per notch of a stepped wheel, as `ROSEMARY_WHEEL_SCALE` multiplies
+/// SDL's one. Measured on recordings of the same Roblox page and a mouse wheel:
+/// a burst scrolled about 270 px under Rosemary and about 570 px under the
+/// Android runtime, so one SDL notch is scaled to match. The recordings do not
+/// say how many notches a burst was, which is why this is a knob.
+const DEFAULT_WHEEL_SCALE: f32 = 2.0;
+
+#[static_init::dynamic]
+static WHEEL_SCALE: f32 = parse_wheel_scale(std::env::var("ROSEMARY_WHEEL_SCALE").ok().as_deref());
+
+fn parse_wheel_scale(value: Option<&str>) -> f32 {
+    value
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(DEFAULT_WHEEL_SCALE)
+}
+
 /// The touchpad gesture in flight. See [`scrollphase`].
 struct ScrollState {
     phases: Phases,
@@ -1255,6 +1279,20 @@ fn scroll(
     points: Option<(f64, f64)>,
 ) {
     let at = *POINTER.lock().unwrap_or_else(|e| e.into_inner());
+    if tracing() {
+        // The NSEvent fields a guest reads, so a notch can be compared with
+        // what another runtime hands the same engine.
+        let lines = (x, y);
+        let reads = if precise {
+            points
+        } else {
+            Some((f64::from(x), f64::from(y)))
+        };
+        eprintln!(
+            "rosemary: appkit: NSEvent scrollWheel deltaXY={lines:?} scrollingDeltaXY={reads:?} \
+             hasPreciseScrollingDeltas={precise} phase={phase} directionInverted={inverted}"
+        );
+    }
     send(id, Some(at), |window, location| Fields {
         kind: kind::SCROLL_WHEEL,
         modifiers: current_modifiers(),
@@ -2839,5 +2877,19 @@ mod modal_presentation_tests {
             0,
             "modal presentation must not invoke arbitrary guest pump hooks"
         );
+    }
+}
+
+#[cfg(test)]
+mod wheel_scale_tests {
+    use super::*;
+
+    #[test]
+    fn wheel_scale_defaults_and_rejects_nonsense() {
+        assert_eq!(parse_wheel_scale(None), DEFAULT_WHEEL_SCALE);
+        assert_eq!(parse_wheel_scale(Some("3.5")), 3.5);
+        assert_eq!(parse_wheel_scale(Some("0")), DEFAULT_WHEEL_SCALE);
+        assert_eq!(parse_wheel_scale(Some("-1")), DEFAULT_WHEEL_SCALE);
+        assert_eq!(parse_wheel_scale(Some("x")), DEFAULT_WHEEL_SCALE);
     }
 }

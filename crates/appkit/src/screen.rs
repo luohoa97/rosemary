@@ -2430,9 +2430,8 @@ fn set_still_at(point: Option<(f32, f32)>) {
 /// frozen point, so only SDL's position says whether anything moved.
 pub(crate) fn note_motion_at(x: f32, y: f32) {
     let mut still = STILL_AT.lock().unwrap_or_else(|e| e.into_inner());
-    let moved = |(sx, sy): (f32, f32)| {
-        (sx - x).abs() > STILL_EPSILON || (sy - y).abs() > STILL_EPSILON
-    };
+    let moved =
+        |(sx, sy): (f32, f32)| (sx - x).abs() > STILL_EPSILON || (sy - y).abs() > STILL_EPSILON;
     if still.is_some_and(moved) {
         *still = None;
     }
