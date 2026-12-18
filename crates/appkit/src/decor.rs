@@ -19,7 +19,8 @@ use objc::sel::Sel;
 use static_init::dynamic;
 
 /// `ROSEMARY_DECORATIONS`: `client` (the default) draws the titlebar here;
-/// `server` leaves it to the host's window manager.
+/// `server` leaves it to the host's window manager; `embedded` draws no chrome
+/// at all, for a process whose own toolkit window carries it.
 pub const DECORATIONS_ENV: &str = "ROSEMARY_DECORATIONS";
 /// `ROSEMARY_MENU`: `global` (the default), `titlebar`, `strip` or `none`.
 pub const MENU_ENV: &str = "ROSEMARY_MENU";
@@ -28,6 +29,10 @@ pub const MENU_ENV: &str = "ROSEMARY_MENU";
 pub enum Decorations {
     Client,
     Server,
+    /// The window is a borderless child of a window the embedding process
+    /// owns, which draws the titlebar and the menus. Nothing here does: no
+    /// chrome inset, no menus in the window, none exported to the desktop.
+    Embedded,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +55,13 @@ pub struct Config {
 }
 
 impl Config {
+    /// What an embedding process gets: the chrome is its own.
+    const EMBEDDED: Config = Config {
+        decorations: Decorations::Embedded,
+        menu: MenuPlacement::Hidden,
+        global: false,
+    };
+
     /// The configuration the two variables' values ask for; anything
     /// unrecognised is the default, with a warning.
     pub fn parse(decorations: Option<&str>, menu: Option<&str>) -> Config {
@@ -60,15 +72,23 @@ impl Config {
             None => Decorations::Client,
             Some(v) if v == "client" || v.is_empty() => Decorations::Client,
             Some(v) if v == "server" => Decorations::Server,
+            Some(v) if v == "embedded" => Decorations::Embedded,
             Some(v) => {
                 warn(DECORATIONS_ENV, &v);
                 Decorations::Client
             }
         };
+        if decorations == Decorations::Embedded {
+            // Whatever `ROSEMARY_MENU` says: there is no window of this
+            // runtime's to put menus in, and the host's menu bar is not one
+            // it exports to.
+            return Config::EMBEDDED;
+        }
         let default_menu = match decorations {
             Decorations::Client => MenuPlacement::Titlebar,
             // There is no titlebar of this runtime's to put them in.
             Decorations::Server => MenuPlacement::Strip,
+            Decorations::Embedded => MenuPlacement::Hidden,
         };
         let (menu, global) = match menu.map(|v| v.trim().to_ascii_lowercase()) {
             None => (default_menu, true),
@@ -120,7 +140,22 @@ pub fn config() -> Config {
             false => config,
         }
     };
-    *CONFIG
+    match EMBEDDED.load(Ordering::Relaxed) {
+        true => Config::EMBEDDED,
+        false => *CONFIG,
+    }
+}
+
+/// Set by [`embed`].
+static EMBEDDED: AtomicBool = AtomicBool::new(false);
+
+/// Run as a child of a window the embedding process owns, as
+/// `ROSEMARY_DECORATIONS=embedded` does, for a process that decides so in
+/// code. Call before [`crate::bootstrap`] and before the first window: the
+/// libdecor hints are read as video starts, and a window made earlier keeps
+/// the chrome it was given.
+pub fn embed() {
+    EMBEDDED.store(true, Ordering::Relaxed);
 }
 
 /// Whether the chrome is drawn dark. The chrome is the host's, not the
@@ -145,10 +180,10 @@ fn follow_system_theme() -> bool {
 
 /// Set what has to be decided before SDL's video subsystem starts.
 pub(crate) fn install() {
-    if config().decorations == Decorations::Client {
+    if config().decorations != Decorations::Server {
         // libdecor's GTK plugin loads GTK 3 into the process, which cannot
         // share it with the GTK 4 that WebKit loads. Nothing of libdecor's is
-        // needed once the chrome is drawn here.
+        // needed once the chrome is drawn here, or by the embedding process.
         sdl3::video::set_hint(sdl3::video::HINT_WAYLAND_ALLOW_LIBDECOR, c"0");
         sdl3::video::set_hint(sdl3::video::HINT_WAYLAND_PREFER_LIBDECOR, c"0");
     }
@@ -2247,6 +2282,18 @@ mod tests {
         assert_eq!(config.menu, MenuPlacement::Strip);
         let config = Config::parse(Some("Server"), Some("none"));
         assert_eq!(config.menu, MenuPlacement::Hidden);
+    }
+
+    #[test]
+    fn embedded_decorations_draw_no_chrome_whatever_the_menu_asks() {
+        for menu in [None, Some("global"), Some("titlebar"), Some("strip")] {
+            let config = Config::parse(Some("embedded"), menu);
+            assert_eq!(config.decorations, Decorations::Embedded, "{menu:?}");
+            assert_eq!(config.menu, MenuPlacement::Hidden, "{menu:?}");
+            assert!(!config.global, "{menu:?}");
+            assert_eq!(chrome_height(config, false, false, false), 0.0, "{menu:?}");
+            assert_eq!(chrome_height(config, false, true, false), 0.0, "{menu:?}");
+        }
     }
 
     #[test]
