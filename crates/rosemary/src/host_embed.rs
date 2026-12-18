@@ -32,7 +32,9 @@ use std::ffi::{CStr, c_void};
 use std::sync::Mutex;
 use std::thread::ThreadId;
 
-use cordialhost::{Close, HostId, HostWindow, Rect, Registry, Sizing, Slot, Subsurface};
+use cordialhost::{
+    Close, HostId, HostWindow, Rect, Registry, Sizing, Slot, Subsurface, window_title,
+};
 
 /// What selects this host. The one accepted value names Cordial's.
 pub const ENV: &str = "ROSEMARY_HOST";
@@ -73,6 +75,10 @@ thread_local! {
     /// presented in. Kept apart from `HOSTS` so that it can be set while that
     /// is borrowed.
     static DIALOG_UP: Cell<bool> = const { Cell::new(false) };
+    /// The connection the first host window opened, kept apart from `HOSTS`
+    /// for the same reason: `open_host` can be asked while that is borrowed,
+    /// and must still answer with this and never make a second window.
+    static DISPLAY: Cell<*mut c_void> = const { Cell::new(std::ptr::null_mut()) };
 }
 
 /// The widget of the window dialogs go over and the thread it belongs to, for
@@ -84,6 +90,23 @@ struct Hosted {
 }
 
 static HOSTED: Mutex<Option<Hosted>> = Mutex::new(None);
+
+/// `ROSEMARY_TRACE_HOST`: say every host window made, which program window it
+/// took, and whether it was reused, created or taken over in a remake. A second
+/// or inner window in a report is then named by the line that made it, instead
+/// of being guessed at.
+fn trace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ROSEMARY_TRACE_HOST").is_some())
+}
+
+macro_rules! trace {
+    ($($arg:tt)*) => {
+        if trace_on() {
+            eprintln!("rosemary: host: {}", format_args!($($arg)*));
+        }
+    };
+}
 
 pub fn configure() {
     match std::env::var(ENV).as_deref() {
@@ -192,14 +215,17 @@ fn stack(host: &mut Host) -> bool {
 /// again. A host window made each time left a second, empty one beside the
 /// game's, so a connection already open is answered with and nothing is made.
 fn open_host() -> *mut c_void {
-    if let Some(display) = HOSTS.with(|hosts| {
-        hosts
-            .try_borrow()
-            .ok()?
-            .first()
-            .and_then(|(_, host)| host.window.wl_display())
-    }) {
-        return display;
+    let known = DISPLAY.get();
+    if !known.is_null() {
+        trace!("open_host: answered with the existing connection {known:p}");
+        return known;
+    }
+    // Asked from inside a call that holds the hosts, with no host window yet:
+    // making one now could not be recorded, and an unrecorded one is the
+    // second window. Decline, so SDL is asked again at its next video start.
+    if HOSTS.with(|hosts| hosts.try_borrow_mut().is_err()) {
+        eprintln!("rosemary: host: asked for a host window while the hosts were in use; deferred");
+        return std::ptr::null_mut();
     }
     let window = match HostWindow::new(CANVAS_SIZE.0, CANVAS_SIZE.1) {
         Ok(window) => window,
@@ -214,8 +240,12 @@ fn open_host() -> *mut c_void {
     };
     let display = window.wl_display().unwrap_or(std::ptr::null_mut());
     let id = REGISTRY.with(|registry| registry.borrow_mut().add_host(true));
-    HOSTS.with(|hosts| {
-        let mut hosts = hosts.borrow_mut();
+    trace!(
+        "host window created: {id:?} \"{}\" wl_surface {:?} (the game's, waiting)",
+        window_title(),
+        window.wl_surface()
+    );
+    let kept = with_hosts(|hosts| {
         hosts.push((
             id,
             Host {
@@ -223,8 +253,16 @@ fn open_host() -> *mut c_void {
                 window,
             },
         ));
-        publish_parent(&hosts);
+        publish_parent(hosts);
     });
+    if kept.is_none() {
+        // Borrowed during the window's own GTK iterations: the window is
+        // dropped here rather than left unrecorded.
+        REGISTRY.with(|registry| registry.borrow_mut().remove(id));
+        eprintln!("rosemary: host: the hosts were taken while the window was made; dropped");
+        return std::ptr::null_mut();
+    }
+    DISPLAY.set(display);
     display
 }
 
@@ -246,6 +284,15 @@ fn adopt(sdl: sdl3::Window, title: &CStr, size: (i32, i32)) -> bool {
     let title = title.to_string_lossy();
     with_hosts(|hosts| {
         let slot = REGISTRY.with(|registry| registry.borrow().plan_adopt());
+        trace!(
+            "adopt {sdl:p} \"{title}\" {}x{}: {}",
+            size.0,
+            size.1,
+            match slot {
+                Slot::Reuse(id) => format!("reuse waiting host {id:?}"),
+                Slot::Create => "create a new host window".to_string(),
+            }
+        );
         let (id, created) = match slot {
             Slot::Reuse(id) => (id, false),
             Slot::Create => {
@@ -258,6 +305,10 @@ fn adopt(sdl: sdl3::Window, title: &CStr, size: (i32, i32)) -> bool {
                     }
                 };
                 let id = REGISTRY.with(|registry| registry.borrow_mut().add_host(false));
+                trace!(
+                    "host window created: {id:?} \"{title}\" wl_surface {:?}",
+                    window.wl_surface()
+                );
                 hosts.push((
                     id,
                     Host {
@@ -292,6 +343,7 @@ fn adopt(sdl: sdl3::Window, title: &CStr, size: (i32, i32)) -> bool {
 
 /// `new` takes `old`'s place in its host window, which does not close.
 fn replace(old: sdl3::Window, new: sdl3::Window) -> bool {
+    trace!("remake: {old:p} -> {new:p}");
     let Some(id) = REGISTRY.with(|registry| registry.borrow().host_of(old as usize)) else {
         return false;
     };
@@ -363,7 +415,10 @@ fn attach(host: &mut Host, sdl: sdl3::Window) -> bool {
     }
     // Where the canvas is now, so the child never sits at (0, 0) over the
     // header bar while it waits for the first `place`.
-    let at = host.window.canvas_rect().map_or((0, 0), |rect| (rect.x, rect.y));
+    let at = host
+        .window
+        .canvas_rect()
+        .map_or((0, 0), |rect| (rect.x, rect.y));
     let _commits = sdl3::compositor::guard();
     // SAFETY: three live objects on one connection; the child has no role,
     // as it was made for this, and the host window outlives it.
