@@ -1,0 +1,12 @@
+[package]
+name = "cordialhost"
+description = "The window Cordial hosts Rosemary's game window in: GTK 4 and libadwaita, loaded at run time"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true
