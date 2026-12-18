@@ -1844,7 +1844,7 @@ fn creation_flags(style_mask: usize, transparent: bool, api: Api) -> u64 {
     if style_mask & style::RESIZABLE != 0 {
         flags |= sdl3::video::flags::RESIZABLE;
     }
-    if style_mask & style::TITLED == 0 || draws_own_titlebar() {
+    if style_mask & style::TITLED == 0 || !host_decorates() {
         flags |= sdl3::video::flags::BORDERLESS;
     }
     // Room for the chrome's rounded corners. Only on Wayland: an X11 window
@@ -1874,6 +1874,13 @@ fn flags_for(window: &Window, api: Api) -> u64 {
 /// window manager's.
 fn draws_own_titlebar() -> bool {
     crate::decor::config().decorations == crate::decor::Decorations::Client
+}
+
+/// Whether the window manager draws a titled window's titlebar. Not when it
+/// is this runtime's, nor when the embedding process draws one around the
+/// window.
+fn host_decorates() -> bool {
+    crate::decor::config().decorations == crate::decor::Decorations::Server
 }
 
 /// The graphics API a window is created for.
@@ -3464,7 +3471,7 @@ fn apply_style(receiver: Id) {
         return;
     }
     let titled = window.style_mask & style::TITLED != 0;
-    sdl3::video::set_window_bordered(sdl, titled && !draws_own_titlebar());
+    sdl3::video::set_window_bordered(sdl, titled && host_decorates());
     sdl3::video::set_window_always_on_top(sdl, window.level >= window_level::FLOATING);
     refit_inset(receiver);
     // The resizable bit is the one that is not simply followed once the
@@ -5506,7 +5513,7 @@ mod tests {
         );
         assert_eq!(
             creation_flags(style::TITLED, false, api) & flags::BORDERLESS != 0,
-            draws_own_titlebar(),
+            !host_decorates(),
             "a titled window is bordered exactly when the host draws its titlebar"
         );
         assert_ne!(creation_flags(0, false, api) & flags::BORDERLESS, 0);
