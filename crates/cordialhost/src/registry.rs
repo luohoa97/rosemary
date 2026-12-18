@@ -11,6 +11,8 @@
 //! by a number of its own, because the address is reused by SDL and the
 //! program's window is replaced by another one when it is remade.
 
+use crate::quit::QuitMode;
+
 /// An SDL window, by address.
 pub type Key = usize;
 
@@ -63,6 +65,10 @@ pub enum Close {
     Destroy,
     /// There is nothing of the program's in it, and nothing else remains.
     Exit,
+    /// The game's own window, under [`QuitMode::Host`]: the host ends the
+    /// program without asking it, because asking is what brings up Roblox's
+    /// leave-confirmation popup (`crate::quit`).
+    Quit,
 }
 
 /// What a turn of the pump found changed.
@@ -186,10 +192,13 @@ impl Registry {
         reaped
     }
 
-    /// What the window's close button asks for.
-    pub fn close(&self, id: HostId) -> Option<Close> {
+    /// What the window's close button asks for. Only the game's window quits
+    /// from the host: another titled window is one of the program's own,
+    /// which it closes as it likes.
+    pub fn close(&self, id: HostId, mode: QuitMode) -> Option<Close> {
         let entry = self.entries.iter().find(|entry| entry.id == id)?;
         Some(match entry.sdl {
+            Some(_) if entry.game && mode == QuitMode::Host => Close::Quit,
             Some(sdl) => Close::Ask(sdl),
             None if self.entries.len() > 1 => Close::Destroy,
             None => Close::Exit,
@@ -290,8 +299,8 @@ mod tests {
         assert_eq!(reaped.emptied, vec![second]);
         assert_eq!(reaped.destroy, vec![second]);
         assert_eq!(registry.host_of(A), Some(game));
-        assert_eq!(registry.close(game), Some(Close::Ask(A)));
-        assert_eq!(registry.close(second), None, "it is gone");
+        assert_eq!(registry.close(game, QuitMode::Guest), Some(Close::Ask(A)));
+        assert_eq!(registry.close(second, QuitMode::Guest), None, "it is gone");
     }
 
     #[test]
@@ -302,7 +311,7 @@ mod tests {
         registry.reap(&[A, B]);
         let reaped = registry.reap(&[B]);
         assert_eq!(reaped.destroy, vec![game]);
-        assert_eq!(registry.close(second), Some(Close::Ask(B)));
+        assert_eq!(registry.close(second, QuitMode::Guest), Some(Close::Ask(B)));
     }
 
     #[test]
@@ -311,7 +320,7 @@ mod tests {
         let reaped = registry.reap(&[]);
         assert_eq!(reaped.emptied, vec![game]);
         assert!(reaped.destroy.is_empty(), "something is left to look at");
-        assert_eq!(registry.close(game), Some(Close::Exit));
+        assert_eq!(registry.close(game, QuitMode::Guest), Some(Close::Exit));
         // The program's next window goes in it.
         assert_eq!(registry.plan_adopt(), Slot::Reuse(game));
     }
@@ -321,9 +330,9 @@ mod tests {
         let mut registry = Registry::new();
         let game = registry.add_host(true);
         let second = registry.add_host(false);
-        assert_eq!(registry.close(game), Some(Close::Destroy));
+        assert_eq!(registry.close(game, QuitMode::Guest), Some(Close::Destroy));
         registry.remove(game);
-        assert_eq!(registry.close(second), Some(Close::Exit));
+        assert_eq!(registry.close(second, QuitMode::Guest), Some(Close::Exit));
     }
 
     #[test]
@@ -334,7 +343,32 @@ mod tests {
         registry.reap(&[A, B]);
         let reaped = registry.reap(&[]);
         assert_eq!(reaped.destroy, vec![second]);
-        assert_eq!(registry.close(game), Some(Close::Exit));
+        assert_eq!(registry.close(game, QuitMode::Guest), Some(Close::Exit));
+    }
+
+    #[test]
+    fn the_games_close_button_quits_from_the_host_and_asks_nothing() {
+        let (mut registry, game) = with_game();
+        let second = registry.add_host(false);
+        registry.bind(second, B);
+        assert_eq!(registry.close(game, QuitMode::Host), Some(Close::Quit));
+        assert_eq!(
+            registry.close(second, QuitMode::Host),
+            Some(Close::Ask(B)),
+            "the program's other windows are still its own to close"
+        );
+        assert_eq!(
+            Registry::new().close(game, QuitMode::Host),
+            None,
+            "no such window"
+        );
+    }
+
+    #[test]
+    fn an_empty_games_window_still_exits_under_the_host() {
+        let (mut registry, game) = with_game();
+        registry.reap(&[]);
+        assert_eq!(registry.close(game, QuitMode::Host), Some(Close::Exit));
     }
 
     #[test]
@@ -342,8 +376,8 @@ mod tests {
         let (mut registry, game) = with_game();
         let second = registry.add_host(false);
         registry.bind(second, B);
-        assert_eq!(registry.close(game), Some(Close::Ask(A)));
-        assert_eq!(registry.close(second), Some(Close::Ask(B)));
+        assert_eq!(registry.close(game, QuitMode::Guest), Some(Close::Ask(A)));
+        assert_eq!(registry.close(second, QuitMode::Guest), Some(Close::Ask(B)));
     }
 
     #[test]

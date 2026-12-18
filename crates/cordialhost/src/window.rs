@@ -84,6 +84,11 @@ const HOST_CLASS: &std::ffi::CStr = c"cordial-engine-host";
 /// is what names the one that was pressed.
 static CLOSE_REQUESTS: CloseRequests = CloseRequests::new();
 
+/// Ctrl+Q was pressed at a host window since the last
+/// [`HostWindow::take_quit_request`]. Process-wide: it quits the program,
+/// whichever window it was typed at.
+static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
 /// Close requests by window, so that one window's is not taken for another's.
 struct CloseRequests(Mutex<Vec<usize>>);
 
@@ -152,6 +157,9 @@ struct Keyboard {
     key_events: Cell<u64>,
     commits: Cell<u64>,
     preedits: Cell<u64>,
+    /// The hardware keycode of a host quit chord that was kept from the game,
+    /// so that its release is kept from it too.
+    swallowed: Cell<Option<u32>>,
 }
 
 /// What GTK's keyboard callbacks have done so far, for a trace.
@@ -298,6 +306,7 @@ impl HostWindow {
             key_events: Cell::new(0),
             commits: Cell::new(0),
             preedits: Cell::new(0),
+            swallowed: Cell::new(None),
         }));
         // SAFETY: GTK is initialised and `keyboard` is leaked until `Drop`,
         // which destroys the window and the context, and so every connection
@@ -482,6 +491,18 @@ impl HostWindow {
     /// stays open: whether the game closes is the game's to say.
     pub fn take_close_request(&self) -> bool {
         CLOSE_REQUESTS.take(self.window as usize)
+    }
+
+    /// Ask for the window to be closed as its close button does, for a close
+    /// chord the program's side kept from the program.
+    pub fn request_close(&self) {
+        CLOSE_REQUESTS.request(self.window as usize);
+    }
+
+    /// Whether Ctrl+Q was pressed at any host window since the last call.
+    /// Only ever set under [`crate::QuitMode::Host`].
+    pub fn take_quit_request() -> bool {
+        QUIT_REQUESTED.swap(false, Ordering::AcqRel)
     }
 
     /// What was typed at the window since the last call, in order.
@@ -744,6 +765,17 @@ unsafe extern "C" fn key_pressed(
     unsafe {
         let keyboard = &*(data as *const Keyboard);
         keyboard.key_events.set(keyboard.key_events.get() + 1);
+        // Ctrl+Q reached the game as a key, which the program can take for
+        // Cmd+Q and answer with its own leave-confirmation popup instead of
+        // quitting. Kept from it, press and release, and the host quits.
+        if crate::QuitMode::current() == crate::QuitMode::Host
+            && crate::quit::is_quit_chord(keyval, state)
+        {
+            trace!("key keyval={keyval:#x} state={state:#x} kept from the game: ctrl+q quits");
+            keyboard.swallowed.set(Some(keycode));
+            QUIT_REQUESTED.store(true, Ordering::Release);
+            return 1;
+        }
         keyboard.key(controller, keyval, keycode, state, true)
     };
     1
@@ -761,6 +793,10 @@ unsafe extern "C" fn key_released(
     unsafe {
         let keyboard = &*(data as *const Keyboard);
         keyboard.key_events.set(keyboard.key_events.get() + 1);
+        if keyboard.swallowed.get() == Some(keycode) {
+            keyboard.swallowed.set(None);
+            return;
+        }
         keyboard.key(controller, keyval, keycode, state, false)
     };
 }

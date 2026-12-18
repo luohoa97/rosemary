@@ -734,12 +734,52 @@ unsafe extern "C" fn terminate(receiver: Id, _sel: Sel, _sender: Id) {
         return;
     }
     // SAFETY: an application.
-    let delegate = unsafe { (*(receiver as *const Application)).delegate };
-    let notification =
-        foundation::notification::make(WILL_TERMINATE, receiver, std::ptr::null_mut());
+    unsafe { will_terminate_and_exit(receiver) }
+}
+
+/// End the program because its host was told to quit, telling it rather than
+/// asking it: `-applicationWillTerminate:` and its notification, then the
+/// process's exit handlers, as `-terminate:` does once the delegate agrees.
+///
+/// Not `-terminate:`, whose `-applicationShouldTerminate:` is where Roblox
+/// puts up its leave-confirmation popup, so a host's close button or Ctrl+Q
+/// brought that up instead of quitting. Cordial's Android runtime ends its
+/// engine the same way, with lifecycle calls that tell and do not ask.
+///
+/// On the main thread, from the event pump.
+pub fn terminate_from_host() -> ! {
+    let app = shared();
+    if app.is_null() {
+        trace_quit("no application yet: exiting");
+        darwin::exit::finalize(0);
+        std::process::exit(0);
+    }
+    // SAFETY: the shared application, on the main thread as promised.
+    unsafe { will_terminate_and_exit(app) }
+}
+
+/// `ROSEMARY_TRACE_HOST`: each step of a quit the host made.
+fn trace_quit(step: &str) {
+    if sdl3::trace_host() {
+        eprintln!("rosemary: host: quit: {step}");
+    }
+}
+
+/// What `-terminate:` does once it has been agreed to.
+///
+/// # Safety
+///
+/// `app` must be an application, on the main thread.
+unsafe fn will_terminate_and_exit(app: Id) -> ! {
+    // SAFETY: an application.
+    let delegate = unsafe { (*(app as *const Application)).delegate };
+    let notification = foundation::notification::make(WILL_TERMINATE, app, std::ptr::null_mut());
+    trace_quit("-applicationWillTerminate:");
     // SAFETY: a delegate method is `void (id, SEL, NSNotification *)`.
     unsafe { send_if_implemented(delegate, "applicationWillTerminate:", notification) };
-    foundation::notification::post(WILL_TERMINATE, receiver, std::ptr::null_mut());
+    trace_quit("NSApplicationWillTerminateNotification");
+    foundation::notification::post(WILL_TERMINATE, app, std::ptr::null_mut());
+    trace_quit("exit handlers, then exit(0)");
     darwin::exit::finalize(0);
     std::process::exit(0);
 }
