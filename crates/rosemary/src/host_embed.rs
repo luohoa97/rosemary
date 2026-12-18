@@ -112,9 +112,11 @@ static HOSTED: Mutex<Option<Hosted>> = Mutex::new(None);
 /// took, and whether it was reused, created or taken over in a remake. A second
 /// or inner window in a report is then named by the line that made it, instead
 /// of being guessed at.
+///
+/// The same switch as `sdl3::trace_host`, so the control surface's `trace`
+/// verb turns this on with the rest.
 fn trace_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("ROSEMARY_TRACE_HOST").is_some())
+    sdl3::trace_host()
 }
 
 macro_rules! trace {
@@ -138,7 +140,7 @@ pub fn configure() {
 /// inherits `ROSEMARY_HOST` from the player that started it, and its own
 /// titled window then got a host window of its own: the blank second Cordial
 /// window beside the game. Only the program the user launched is hosted.
-fn is_nested_app(program: &str) -> bool {
+pub(crate) fn is_nested_app(program: &str) -> bool {
     program.matches(".app/").count() >= 2
 }
 
@@ -156,6 +158,7 @@ fn enable() {
         );
         return;
     }
+    HOSTING.store(true, std::sync::atomic::Ordering::Relaxed);
     appkit::decor::embed();
     sdl3::video::set_external_wayland_display(open_host);
     appkit::embed::install(appkit::embed::Embedder {
@@ -172,6 +175,71 @@ fn enable() {
         parent: web_view_parent,
         dialogs_open,
     });
+}
+
+/// Whether this process hosts its windows, for the control surface.
+static HOSTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn hosting() -> bool {
+    HOSTING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What the development control surface reports of the game's host window.
+pub(crate) struct Facts {
+    /// The game's SDL window, by address, or 0 while it has none.
+    pub sdl: usize,
+    pub overscan: i32,
+    pub header: bool,
+    pub fullscreen: bool,
+    pub active: bool,
+    pub canvas: Option<Rect>,
+    pub hosts: usize,
+}
+
+/// The game's host window as it stands, for `devctl`. On the video thread;
+/// `None` when not hosting, or when the hosts are borrowed further up.
+pub(crate) fn facts() -> Option<Facts> {
+    if !hosting() {
+        return None;
+    }
+    let preferred = REGISTRY.with(|registry| registry.borrow().preferred());
+    with_hosts(|hosts| {
+        let host = hosts.iter().find(|(id, _)| Some(*id) == preferred).map(|(_, host)| host)?;
+        let child = host.child.as_ref();
+        Some(Facts {
+            sdl: child.map_or(0, |child| child.sdl as usize),
+            overscan: child.map_or(0, |child| child.overscan),
+            header: host.window.header_revealed(),
+            fullscreen: host.window.is_fullscreen(),
+            active: host.window.is_active(),
+            canvas: host.window.canvas_rect(),
+            hosts: hosts.len(),
+        })
+    })
+    .flatten()
+}
+
+/// Full screen for the game's host window, as its own button would, or the
+/// other way from now. The program hears of it when GTK says so, as it does
+/// of any other change. The answer is what was asked for.
+pub(crate) fn set_game_fullscreen(on: Option<bool>) -> Result<bool, String> {
+    let preferred = REGISTRY.with(|registry| registry.borrow().preferred());
+    with_hosts(|hosts| {
+        let host = hosts
+            .iter()
+            .find(|(id, _)| Some(*id) == preferred)
+            .map(|(_, host)| host)
+            .ok_or("there is no host window")?;
+        let on = on.unwrap_or(!host.window.is_fullscreen());
+        host.window.set_fullscreen(on);
+        Ok(on)
+    })
+    .unwrap_or(Err("the host windows are in use; try again".into()))
+}
+
+/// End the program from the host, as Ctrl+Q does. Outside every borrow.
+pub(crate) fn quit_from_control() -> ! {
+    quit("devctl quit")
 }
 
 fn web_view_parent() -> webkit::host::Parent {

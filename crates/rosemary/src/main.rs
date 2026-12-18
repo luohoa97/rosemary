@@ -16,6 +16,8 @@ use mimalloc::MiMalloc;
 
 mod desktop_cli;
 #[cfg(target_os = "linux")]
+mod devctl;
+#[cfg(target_os = "linux")]
 mod host_embed;
 #[cfg(target_os = "linux")]
 mod host_pointer;
@@ -477,6 +479,9 @@ fn launch(path: OsString, options: &RunOptions, args: Vec<OsString>) -> ExitCode
     // Before appkit reads its decoration settings and before video starts.
     #[cfg(target_os = "linux")]
     host_embed::configure();
+    // After the host, whose state it reports, and before the program runs.
+    #[cfg(target_os = "linux")]
+    devctl::start();
     #[cfg(target_os = "macos")]
     imply_builtin_runtime();
     // The guest's *arguments* are bytes; its own path is not. Refused by
