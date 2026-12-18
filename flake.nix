@@ -120,6 +120,9 @@
               pkgs.webkitgtk_6_0
               # webkit: the compositor WebKitGTK's windows are shown in.
               pkgs.libxkbcommon
+              # crates/cordialhost: the window Cordial embeds Rosemary in.
+              pkgs.gtk4
+              pkgs.libadwaita
               # NSStatusItem: SDL's tray dlopens an AppIndicator and GTK 3.
               pkgs.libayatana-appindicator
               pkgs.gtk3
