@@ -160,4 +160,5 @@ target/release/rosemary --native /path/to/application [args...]
 ```
 
 See [`docs/usage.md`](docs/usage.md) for runtime options and environment
-variables.
+variables. For driving a running game from a script or an agent, see
+[`docs/dev-control.md`](docs/dev-control.md).
