@@ -184,7 +184,8 @@ pub fn title_for(uri: &str) -> String {
     let verdict = evaluate(uri);
     match verdict.host.as_str() {
         "none" => String::new(),
-        host => host.to_string(),
+        // The same rule as Android's dialog, with the domain always asked for.
+        host => cordial_webview_core::dialog_title(true, None, host),
     }
 }
 
