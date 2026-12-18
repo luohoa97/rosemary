@@ -13,3 +13,6 @@ flate2 = "1"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+sdl3.workspace = true
