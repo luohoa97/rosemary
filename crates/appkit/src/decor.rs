@@ -2407,6 +2407,39 @@ mod tests {
     }
 
     #[test]
+    fn an_embedded_window_reserves_no_row_of_its_own_whatever_its_style() {
+        let embedded = Config::EMBEDDED;
+        for (titled, panel, fullscreen, full_size) in
+            (0..16).map(|bits| (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0))
+        {
+            let note = format!("titled {titled} panel {panel} full {fullscreen} size {full_size}");
+            assert_eq!(
+                inset_for(embedded, titled, panel, fullscreen, full_size),
+                0.0,
+                "{note}"
+            );
+            assert_eq!(
+                overlaid_titlebar_height(embedded, titled, fullscreen),
+                0.0,
+                "{note}"
+            );
+            let facts = Facts {
+                titled,
+                panel,
+                fullscreen,
+                full_size,
+                closable: true,
+                miniaturizable: true,
+                resizable: true,
+                shown: true,
+                ..Facts::default()
+            };
+            assert_eq!(rows(embedded, &facts), (0.0, 0.0), "{note}");
+            assert!(!overlays_buttons(embedded, &facts), "{note}");
+        }
+    }
+
+    #[test]
     fn an_unknown_value_is_the_default() {
         let config = Config::parse(Some("sideways"), Some("everywhere"));
         assert_eq!(config, Config::parse(None, None));
