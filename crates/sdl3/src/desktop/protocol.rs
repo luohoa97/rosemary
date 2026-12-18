@@ -567,8 +567,19 @@ impl Wire for Event {
                     .put(x)
                     .put(y);
             }
-            Event::MouseWheel { window, x, y } => {
-                out.put(&16u8).put(window).put(x).put(y);
+            Event::MouseWheel {
+                window,
+                x,
+                y,
+                precise,
+                inverted,
+            } => {
+                out.put(&16u8)
+                    .put(window)
+                    .put(x)
+                    .put(y)
+                    .put(precise)
+                    .put(inverted);
             }
             Event::Pinch {
                 window,
@@ -661,6 +672,8 @@ impl Wire for Event {
                 window: input.take()?,
                 x: input.take()?,
                 y: input.take()?,
+                precise: input.take()?,
+                inverted: input.take()?,
             },
             17 => Event::Pinch {
                 window: input.take()?,
@@ -838,6 +851,13 @@ mod tests {
                 window: 1,
                 scale: 1.5,
                 phase: PinchPhase::Changed,
+            },
+            Event::MouseWheel {
+                window: 4,
+                x: 0.25,
+                y: -1.5,
+                precise: true,
+                inverted: true,
             },
             Event::Quit,
         ];
