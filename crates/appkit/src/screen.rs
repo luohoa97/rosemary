@@ -1537,6 +1537,7 @@ mod tests {
         recentring: Option<Recentring>,
         suspension: u8,
         by_drag: bool,
+        still_at: Option<(f32, f32)>,
     }
 
     impl MouseState {
@@ -1552,6 +1553,7 @@ mod tests {
                 ),
                 suspension: SUSPENSION.swap(suspension::NONE, std::sync::atomic::Ordering::AcqRel),
                 by_drag: DISASSOCIATED_BY_DRAG.swap(false, std::sync::atomic::Ordering::AcqRel),
+                still_at: STILL_AT.lock().unwrap_or_else(|e| e.into_inner()).take(),
             }
         }
     }
@@ -1562,6 +1564,7 @@ mod tests {
             ASSOCIATED.store(self.associated, std::sync::atomic::Ordering::Release);
             SUSPENSION.store(self.suspension, std::sync::atomic::Ordering::Release);
             DISASSOCIATED_BY_DRAG.store(self.by_drag, std::sync::atomic::Ordering::Release);
+            set_still_at(self.still_at);
         }
     }
 
@@ -1653,6 +1656,66 @@ mod tests {
         assert_eq!(suspension_now(), suspension::NONE);
         assert!(!DISASSOCIATED_BY_DRAG.load(std::sync::atomic::Ordering::Acquire));
         assert!(!mouse_is_associated());
+    }
+
+    /// The suspension as `suspend_relative_pointer` leaves it for a hosted
+    /// right-drag released with the cursor frozen at `at`.
+    fn suspended_at(at: (f32, f32)) {
+        DISASSOCIATED_BY_DRAG.store(true, std::sync::atomic::Ordering::Release);
+        set_still_at(Some(at));
+        SUSPENSION.store(
+            suspension::AWAITING_MOTION,
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+
+    /// Brookhaven's trace: the unlock's own motion reaches the guest as a
+    /// `mouseMoved:` at exactly the release's point, and the guest, still
+    /// disassociated, comes back and reasserts. Neither may lock it again.
+    #[test]
+    fn a_motion_that_moved_nothing_keeps_a_release_suspension() {
+        let _state = MouseState::take(false, None);
+        suspended_at((540.0, 384.0));
+        note_motion_at(540.0, 384.0);
+        note_motion_at(540.4, 383.6);
+        motion_taken();
+        assert_eq!(
+            suspension_now(),
+            suspension::AWAITING_MOTION,
+            "the unlock's own motion counted as the guest taking one"
+        );
+        resume_relative_pointer();
+        assert_eq!(unsafe { CGAssociateMouseAndMouseCursorPosition(0) }, 0);
+        assert_eq!(
+            suspension_now(),
+            suspension::AWAITING_MOTION,
+            "a reasserted disassociation locked a pointer that had not moved"
+        );
+        assert!(DISASSOCIATED_BY_DRAG.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_motion_that_moved_the_pointer_ends_a_release_suspension() {
+        let _state = MouseState::take(false, None);
+        suspended_at((540.0, 384.0));
+        note_motion_at(540.0, 384.0);
+        note_motion_at(548.0, 380.0);
+        // Back at the release's point is still a pointer that moved.
+        note_motion_at(540.0, 384.0);
+        motion_taken();
+        assert_eq!(suspension_now(), suspension::MOTION_TAKEN);
+        resume_relative_pointer();
+        assert_eq!(suspension_now(), suspension::NONE);
+        assert!(!DISASSOCIATED_BY_DRAG.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[test]
+    fn associating_ends_a_suspension_whose_pointer_never_moved() {
+        let _state = MouseState::take(false, None);
+        suspended_at((540.0, 384.0));
+        assert_eq!(unsafe { CGAssociateMouseAndMouseCursorPosition(1) }, 0);
+        assert_eq!(suspension_now(), suspension::NONE);
+        assert!(STILL_AT.lock().unwrap().is_none());
     }
 
     #[test]
@@ -2341,6 +2404,40 @@ mod suspension {
 
 static SUSPENSION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(suspension::NONE);
 
+/// Where the pointer was put at a release's suspension, in SDL's window
+/// coordinates, until a motion lands somewhere else.
+///
+/// Freeing the pointer makes a motion of its own: the hosted unlock hints the
+/// cursor to the lock's point and SDL's first absolute motion reports it there
+/// (`absolute motion resumed`), and the X11 path warps to the frozen point.
+/// Counted as the guest's motion, that ended the suspension within one turn of
+/// the loop: Brookhaven took a `mouseMoved:` at exactly the release's point,
+/// came back for an event still disassociated, and was locked again
+/// milliseconds after the release, so every later click was dead.
+static STILL_AT: std::sync::Mutex<Option<(f32, f32)>> = std::sync::Mutex::new(None);
+
+/// How far a motion has to be from [`STILL_AT`] to count as the pointer moving.
+/// The hint goes through Wayland's fixed point and GDK's coordinates on its way
+/// back, so not exact.
+const STILL_EPSILON: f32 = 1.0;
+
+fn set_still_at(point: Option<(f32, f32)>) {
+    *STILL_AT.lock().unwrap_or_else(|e| e.into_inner()) = point;
+}
+
+/// A motion has arrived at `(x, y)` in SDL's window coordinates, before the
+/// guest is told where its cursor is: while disassociated that is always the
+/// frozen point, so only SDL's position says whether anything moved.
+pub(crate) fn note_motion_at(x: f32, y: f32) {
+    let mut still = STILL_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let moved = |(sx, sy): (f32, f32)| {
+        (sx - x).abs() > STILL_EPSILON || (sy - y).abs() > STILL_EPSILON
+    };
+    if still.is_some_and(moved) {
+        *still = None;
+    }
+}
+
 /// Free the pointer when the last button of a disassociated drag is
 /// released. A guest that associates again on the first motion
 /// after the release needs that motion: SDL's X11 backend takes its confining
@@ -2384,6 +2481,7 @@ pub(crate) fn suspend_relative_pointer() {
         suspended = true;
     }
     if suspended {
+        set_still_at(Some(crate::event::pointer_position()));
         SUSPENSION.store(
             suspension::AWAITING_MOTION,
             std::sync::atomic::Ordering::Release,
@@ -2391,8 +2489,12 @@ pub(crate) fn suspend_relative_pointer() {
     }
 }
 
-/// Note that the guest has dequeued a motion event.
+/// Note that the guest has dequeued a motion event. One that only reports
+/// the pointer where the release left it does not count: see [`STILL_AT`].
 pub(crate) fn motion_taken() {
+    if STILL_AT.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return;
+    }
     let _ = SUSPENSION.compare_exchange(
         suspension::AWAITING_MOTION,
         suspension::MOTION_TAKEN,
@@ -2410,6 +2512,7 @@ pub(crate) fn resume_relative_pointer() {
         return;
     }
     SUSPENSION.store(suspension::NONE, std::sync::atomic::Ordering::Release);
+    set_still_at(None);
     if !mouse_is_associated() {
         DISASSOCIATED_BY_DRAG.store(false, std::sync::atomic::Ordering::Release);
         apply_mouse_association();
@@ -2495,6 +2598,7 @@ pub fn apply_mouse_association() {
     }
     // Whatever it sets supersedes a release's suspension.
     SUSPENSION.store(suspension::NONE, std::sync::atomic::Ordering::Release);
+    set_still_at(None);
     let relative = !mouse_is_associated();
     // While associated, a live recentre or edge hold owns its window's
     // relative mode: Studio reasserts association mid-drag, and dropping the
