@@ -1708,6 +1708,7 @@ unsafe extern "C" fn init_with_content_rect(
     };
     let title = crate::metadata::name();
     let embedded = crate::embed::make_toplevel(
+        crate::embed::Origin::New,
         style_mask,
         is_panel(receiver),
         title,
@@ -1993,7 +1994,16 @@ fn remake(receiver: Id, api: Api, want: Presentation) -> bool {
                 flags,
             )
         }
-        None => sdl3::video::create_window(&title, width.max(1), height.max(1), flags),
+        None => crate::embed::make_toplevel(
+            crate::embed::Origin::Remake { old },
+            window.style_mask,
+            is_panel(receiver),
+            &title,
+            width.max(1),
+            height.max(1),
+            flags,
+        )
+        .or_else(|| sdl3::video::create_window(&title, width.max(1), height.max(1), flags)),
     };
     let Some(new) = new else {
         trace!(
@@ -2552,6 +2562,7 @@ unsafe extern "C" fn set_title(receiver: Id, _sel: Sel, title: Id) {
         return;
     };
     sdl3::video::set_window_title(sdl, &text);
+    crate::embed::retitle(sdl, &String::from_utf8_lossy(text.as_bytes()));
 }
 
 unsafe extern "C" fn title(receiver: Id, _sel: Sel) -> Id {
@@ -3780,7 +3791,10 @@ fn request_host_fullscreen(sdl: sdl3::Window, wanted: bool) -> bool {
     if REJECT_NEXT_FULLSCREEN_REQUEST.with(|reject| reject.replace(false)) {
         return false;
     }
-    sdl3::video::set_window_fullscreen(sdl, wanted)
+    // A window the embedding host holds has no shell surface of SDL's to make
+    // full screen: the host's window is what goes.
+    crate::embed::set_fullscreen(sdl, wanted)
+        .unwrap_or_else(|| sdl3::video::set_window_fullscreen(sdl, wanted))
 }
 
 /// Failure is a delegate method taking NSWindow*, not an NSNotification.

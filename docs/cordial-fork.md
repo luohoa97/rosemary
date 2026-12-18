@@ -16,6 +16,7 @@ go to `microlift/rosemary` as a pull request.
 | `appkit: add embedded decorations, a window with no chrome and no menus` | yes |
 | `cordialhost: add a GTK 4 and libadwaita host window with a subsurface helper` | no |
 | `rosemary: host the first titled window in Cordial's libadwaita window` | no (`host_embed`) |
+| `cordialhost: allow several host windows ...`, `sdl3: let a host say that a window it embeds is full screen`, `rosemary: host every titled window ...` | no |
 | `docs: document ROSEMARY_HOST and the embedded decorations value` | no |
 | `webkit: add the URL policy ...`, `webkit: add the host hook ...`, `webkit: start the engine without a private compositor ...`, `webkit: present each web view as an AdwDialog ...`, `rosemary: give the web view engine the host window ...` | no |
 | `nix: vendor GTK 4 and libadwaita for the Cordial host window` | no |
