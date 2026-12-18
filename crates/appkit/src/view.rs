@@ -2034,7 +2034,7 @@ pub(crate) fn alpha_of(view: Id) -> f64 {
 
 /// The opacity `view` is composited with: its own `-alphaValue` times every
 /// ancestor's, since AppKit fades a view's whole subtree with it.
-pub(crate) fn effective_alpha(view: Id) -> f64 {
+pub fn effective_alpha(view: Id) -> f64 {
     let mut alpha = 1.0;
     let mut current = view;
     for _ in 0..64 {
