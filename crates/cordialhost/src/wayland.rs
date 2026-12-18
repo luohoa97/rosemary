@@ -1,0 +1,298 @@
+//! A `wl_subsurface` of the host window's surface, made over libwayland-client
+//! without linking it.
+//!
+//! The connection is GDK's, and SDL has been handed the same one
+//! (`sdl3::video::set_external_wayland_display`), because a subsurface names
+//! both surfaces and they must be on one connection. Requests are marshalled
+//! the way the generated header's inline wrappers do it.
+
+use std::ffi::{CStr, c_char, c_int, c_void};
+use std::sync::OnceLock;
+
+use crate::dl::{self, Ptr};
+
+const WL_DISPLAY_GET_REGISTRY: u32 = 1;
+const WL_REGISTRY_BIND: u32 = 0;
+const WL_SUBCOMPOSITOR_GET_SUBSURFACE: u32 = 1;
+const WL_SUBSURFACE_DESTROY: u32 = 0;
+const WL_SUBSURFACE_SET_POSITION: u32 = 1;
+const WL_SUBSURFACE_SET_DESYNC: u32 = 5;
+const WL_MARSHAL_FLAG_DESTROY: u32 = 1;
+const SUBCOMPOSITOR_VERSION: u32 = 1;
+
+type Marshal = unsafe extern "C" fn(Ptr, u32, *const c_void, u32, u32, ...) -> Ptr;
+
+#[allow(non_snake_case)]
+struct Client {
+    wl_proxy_marshal_flags: Marshal,
+    wl_proxy_add_listener: unsafe extern "C" fn(Ptr, *const c_void, Ptr) -> c_int,
+    wl_proxy_get_version: unsafe extern "C" fn(Ptr) -> u32,
+    wl_proxy_create_wrapper: unsafe extern "C" fn(Ptr) -> Ptr,
+    wl_proxy_wrapper_destroy: unsafe extern "C" fn(Ptr),
+    wl_proxy_set_queue: unsafe extern "C" fn(Ptr, Ptr),
+    wl_proxy_destroy: unsafe extern "C" fn(Ptr),
+    wl_display_create_queue: unsafe extern "C" fn(Ptr) -> Ptr,
+    wl_display_roundtrip_queue: unsafe extern "C" fn(Ptr, Ptr) -> c_int,
+    wl_display_flush: unsafe extern "C" fn(Ptr) -> c_int,
+    wl_event_queue_destroy: unsafe extern "C" fn(Ptr),
+    wl_registry_interface: Ptr,
+    wl_subcompositor_interface: Ptr,
+    wl_subsurface_interface: Ptr,
+}
+
+// SAFETY: function pointers and the addresses of libwayland's own statics.
+unsafe impl Send for Client {}
+unsafe impl Sync for Client {}
+
+fn client() -> Result<&'static Client, &'static str> {
+    static CLIENT: OnceLock<Result<Client, &'static str>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            let handle = dl::open(&[c"libwayland-client.so.0"])
+                .ok_or("libwayland-client.so.0 is not installed")?;
+            macro_rules! function {
+                ($name:ident) => {
+                    // SAFETY: the prototype wayland-client.h declares for it.
+                    unsafe { dl::entry(handle, cstr(concat!(stringify!($name), "\0"))) }.ok_or(
+                        concat!(stringify!($name), " is missing from libwayland-client"),
+                    )?
+                };
+            }
+            macro_rules! symbol {
+                ($name:ident) => {
+                    dl::data(handle, cstr(concat!(stringify!($name), "\0"))).ok_or(concat!(
+                        stringify!($name),
+                        " is missing from libwayland-client"
+                    ))?
+                };
+            }
+            Ok(Client {
+                wl_proxy_marshal_flags: function!(wl_proxy_marshal_flags),
+                wl_proxy_add_listener: function!(wl_proxy_add_listener),
+                wl_proxy_get_version: function!(wl_proxy_get_version),
+                wl_proxy_create_wrapper: function!(wl_proxy_create_wrapper),
+                wl_proxy_wrapper_destroy: function!(wl_proxy_wrapper_destroy),
+                wl_proxy_set_queue: function!(wl_proxy_set_queue),
+                wl_proxy_destroy: function!(wl_proxy_destroy),
+                wl_display_create_queue: function!(wl_display_create_queue),
+                wl_display_roundtrip_queue: function!(wl_display_roundtrip_queue),
+                wl_display_flush: function!(wl_display_flush),
+                wl_event_queue_destroy: function!(wl_event_queue_destroy),
+                wl_registry_interface: symbol!(wl_registry_interface),
+                wl_subcompositor_interface: symbol!(wl_subcompositor_interface),
+                wl_subsurface_interface: symbol!(wl_subsurface_interface),
+            })
+        })
+        .as_ref()
+        .map_err(|why| *why)
+}
+
+/// `name`, which must end in a NUL, as the `CStr` `dlsym` wants.
+fn cstr(name: &'static str) -> &'static CStr {
+    CStr::from_bytes_with_nul(name.as_bytes()).expect("a NUL-terminated name")
+}
+
+#[repr(C)]
+struct RegistryListener {
+    global: unsafe extern "C" fn(Ptr, Ptr, u32, *const c_char, u32),
+    global_remove: unsafe extern "C" fn(Ptr, Ptr, u32),
+}
+
+#[derive(Default)]
+struct Globals {
+    subcompositor: Option<(u32, u32)>,
+}
+
+unsafe extern "C" fn global(
+    data: Ptr,
+    _registry: Ptr,
+    name: u32,
+    interface: *const c_char,
+    version: u32,
+) {
+    // SAFETY: `data` is the `Globals` `Subsurface::new` lent for the
+    // roundtrip, and `interface` a NUL-terminated name libwayland owns.
+    let (globals, interface) = unsafe { (&mut *(data as *mut Globals), CStr::from_ptr(interface)) };
+    if interface == c"wl_subcompositor" {
+        globals.subcompositor = Some((name, version));
+    }
+}
+
+unsafe extern "C" fn global_remove(_data: Ptr, _registry: Ptr, _name: u32) {}
+
+static LISTENER: RegistryListener = RegistryListener {
+    global,
+    global_remove,
+};
+
+/// A child surface placed in its parent's coordinates.
+pub struct Subsurface {
+    client: &'static Client,
+    display: Ptr,
+    subcompositor: Ptr,
+    subsurface: Ptr,
+    position: (i32, i32),
+}
+
+// SAFETY: raw proxies, used from the one thread that owns the connection.
+unsafe impl Send for Subsurface {}
+
+impl Subsurface {
+    /// Make `child` a subsurface of `parent`, both `wl_surface`s on `display`.
+    ///
+    /// Desynchronised, so the child's buffers show as SDL commits them and not
+    /// when GTK next commits the parent. Its position is still double-buffered
+    /// against the parent's commit: see [`Self::set_position`].
+    ///
+    /// # Safety
+    ///
+    /// All three must be live and on one connection, `child` must have no
+    /// other role, and none may be destroyed before this is dropped.
+    pub unsafe fn new(display: Ptr, parent: Ptr, child: Ptr) -> Result<Self, String> {
+        let client = client()?;
+        // SAFETY: the caller's contract, and libwayland's documented use of a
+        // private queue: the registry's events are dispatched here and not on
+        // GDK's, whose handlers are not for this call to run.
+        unsafe {
+            let queue = (client.wl_display_create_queue)(display);
+            let wrapper = (client.wl_proxy_create_wrapper)(display);
+            if queue.is_null() || wrapper.is_null() {
+                return Err("libwayland could not make an event queue".into());
+            }
+            (client.wl_proxy_set_queue)(wrapper, queue);
+            let registry = (client.wl_proxy_marshal_flags)(
+                wrapper,
+                WL_DISPLAY_GET_REGISTRY,
+                client.wl_registry_interface,
+                (client.wl_proxy_get_version)(wrapper),
+                0,
+                std::ptr::null_mut::<c_void>(),
+            );
+            (client.wl_proxy_wrapper_destroy)(wrapper);
+            let mut globals = Globals::default();
+            (client.wl_proxy_add_listener)(
+                registry,
+                (&raw const LISTENER).cast(),
+                (&raw mut globals).cast(),
+            );
+            let rounded = (client.wl_display_roundtrip_queue)(display, queue);
+            let bound = match (rounded, globals.subcompositor) {
+                (-1, _) => Err("the compositor connection failed".to_string()),
+                (_, None) => Err("the compositor has no wl_subcompositor".to_string()),
+                (_, Some((name, advertised))) => {
+                    let version = advertised.min(SUBCOMPOSITOR_VERSION);
+                    let subcompositor = (client.wl_proxy_marshal_flags)(
+                        registry,
+                        WL_REGISTRY_BIND,
+                        client.wl_subcompositor_interface,
+                        version,
+                        0,
+                        name,
+                        *(client.wl_subcompositor_interface as *const *const c_char),
+                        version,
+                        std::ptr::null_mut::<c_void>(),
+                    );
+                    // Back on the default queue, so nothing it makes later
+                    // is waiting on one that is about to be destroyed.
+                    (client.wl_proxy_set_queue)(subcompositor, std::ptr::null_mut());
+                    Ok(subcompositor)
+                }
+            };
+            (client.wl_proxy_destroy)(registry);
+            (client.wl_event_queue_destroy)(queue);
+            let subcompositor = bound?;
+            if subcompositor.is_null() {
+                return Err("wl_registry.bind of wl_subcompositor failed".into());
+            }
+            let subsurface = (client.wl_proxy_marshal_flags)(
+                subcompositor,
+                WL_SUBCOMPOSITOR_GET_SUBSURFACE,
+                client.wl_subsurface_interface,
+                (client.wl_proxy_get_version)(subcompositor),
+                0,
+                std::ptr::null_mut::<c_void>(),
+                child,
+                parent,
+            );
+            if subsurface.is_null() {
+                return Err("wl_subcompositor.get_subsurface failed".into());
+            }
+            (client.wl_proxy_marshal_flags)(
+                subsurface,
+                WL_SUBSURFACE_SET_DESYNC,
+                std::ptr::null(),
+                (client.wl_proxy_get_version)(subsurface),
+                0,
+            );
+            (client.wl_display_flush)(display);
+            Ok(Self {
+                client,
+                display,
+                subcompositor,
+                subsurface,
+                position: (0, 0),
+            })
+        }
+    }
+
+    /// Where the child's top-left is, in the parent's surface coordinates.
+    ///
+    /// NOTE: `wl_subsurface.set_position` is applied with the parent's next
+    /// commit, whether or not the subsurface is synchronised. GTK commits on
+    /// the layout change that moves the canvas, so the child follows within
+    /// a frame, but a resize drag shows the child a frame or two behind its
+    /// parent. Closing that wants the position and the child's matching
+    /// buffer to land in one parent commit (`wp_fifo`, or a synchronised
+    /// subsurface for the resize frame only); not attempted here.
+    ///
+    /// The caller holds `sdl3::compositor::guard()`.
+    pub fn set_position(&mut self, x: i32, y: i32) {
+        if self.position == (x, y) {
+            return;
+        }
+        self.position = (x, y);
+        // SAFETY: a live subsurface; two `int` arguments, as the protocol
+        // declares them.
+        unsafe {
+            (self.client.wl_proxy_marshal_flags)(
+                self.subsurface,
+                WL_SUBSURFACE_SET_POSITION,
+                std::ptr::null(),
+                (self.client.wl_proxy_get_version)(self.subsurface),
+                0,
+                x as c_int,
+                y as c_int,
+            );
+            (self.client.wl_display_flush)(self.display);
+        }
+    }
+}
+
+impl Drop for Subsurface {
+    fn drop(&mut self) {
+        // SAFETY: the proxies this made; the destructor request frees each.
+        unsafe {
+            (self.client.wl_proxy_marshal_flags)(
+                self.subsurface,
+                WL_SUBSURFACE_DESTROY,
+                std::ptr::null(),
+                (self.client.wl_proxy_get_version)(self.subsurface),
+                WL_MARSHAL_FLAG_DESTROY,
+            );
+            (self.client.wl_proxy_destroy)(self.subcompositor);
+            (self.client.wl_display_flush)(self.display);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_symbol_resolves_where_libwayland_is_installed() {
+        match super::client() {
+            Ok(_) => {}
+            Err(why) if why.ends_with("is not installed") => eprintln!("skipped: {why}"),
+            Err(why) => panic!("{why}"),
+        }
+    }
+}
