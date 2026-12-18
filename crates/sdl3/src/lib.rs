@@ -6637,6 +6637,12 @@ pub mod video {
     }
 
     pub fn warp_mouse_global(x: f32, y: f32) -> bool {
+        // While the host holds the pointer lock, SDL's own warp would put a
+        // second constraint from the same seat on the locked surface, which a
+        // compositor answers by closing the connection.
+        if crate::hosted_pointer::absorbs_global_warp() {
+            return true;
+        }
         if let Some(done) = crate::desktop::warp_mouse_global(x, y) {
             return done;
         }
@@ -6652,6 +6658,12 @@ pub mod video {
     /// Unlike the global spelling, SDL exposes no result, so `false` means
     /// only that the host SDL does not publish the function.
     pub fn warp_mouse_in_window(window: Window, x: f32, y: f32) -> bool {
+        // A hosted window's cursor is the host's, not SDL's: SDL warps through
+        // a momentary lock on its own pointer, which lands on the surface GDK's
+        // pointer has locked and gets the whole connection closed.
+        if crate::hosted_pointer::hosts(window) {
+            return true;
+        }
         if let Some(done) = crate::desktop::warp_mouse_in_window(window, x, y) {
             return done;
         }
