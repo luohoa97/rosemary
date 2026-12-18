@@ -6574,6 +6574,31 @@ fn a_saved_pipeline_cache_is_taken_back_by_the_driver() {
     );
 }
 
+/// A threadgroup size dispatched once is compiled by the next pipeline state
+/// made from the same function, rather than by its first dispatch.
+#[test]
+fn a_dispatched_compute_size_is_compiled_by_the_next_pipeline_state() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let kernel = kernel_from_source(device, TEST_KERNEL, "clear");
+    // SAFETY: a compute pipeline this test made.
+    let state = unsafe { object::body::<pipeline::ComputePipeline>(kernel) };
+    // An odd size no other test dispatches.
+    state.variant([3, 5, 1]).expect("the variant compiles");
+    let again = kernel_from_source(device, TEST_KERNEL, "clear");
+    // SAFETY: a compute pipeline this test made.
+    let again = unsafe { object::body::<pipeline::ComputePipeline>(again) };
+    if std::env::var_os("ROSEMARY_METAL_PREWARM").is_some_and(|value| value == "0")
+        || metal_translate::cache::directory().is_none()
+    {
+        assert_eq!(again.variant_count(), 0, "prewarm off compiles nothing ahead");
+    } else {
+        assert!(again.has_variant([3, 5, 1]), "the recorded size was compiled ahead");
+    }
+}
+
 /// A guest which is killed keeps most of what it compiled: enough new
 /// pipelines save the cache without the process exiting.
 #[test]

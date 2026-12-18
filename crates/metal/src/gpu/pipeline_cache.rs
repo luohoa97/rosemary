@@ -18,12 +18,22 @@ const HEADER_SIZE: usize = MAGIC.len() + LENGTH_SIZE + DIGEST_SIZE;
 /// exiting keeps most of what it compiled.
 const SAVE_INTERVAL: u64 = 64;
 
+/// The longest a pipeline waits to be saved. The count alone leaves the
+/// last few dozen of a session unsaved until exit, and a game is far more
+/// often killed than quit: those are the pipelines first met in play rather
+/// than at load, which are the ones that hitch.
+const SAVE_PERIOD: std::time::Duration = std::time::Duration::from_secs(120);
+
 pub(crate) struct PipelineCache {
     pub handle: vk::PipelineCache,
+    /// The driver's `pipelineCacheUUID`, which names what its data is valid for.
+    pub uuid: [u8; vk::UUID_SIZE],
     /// `None` where the shader cache is disabled.
     path: Option<PathBuf>,
     unsaved: AtomicU64,
     saving: AtomicBool,
+    /// Starts the periodic save, once, from the first pipeline made.
+    periodic: Once,
     /// Held across a save: the background save and the one at exit share a
     /// temporary file.
     writing: Mutex<()>,
@@ -73,16 +83,35 @@ impl PipelineCache {
         }
         Self {
             handle,
+            uuid: properties.pipeline_cache_uuid,
             path,
             unsaved: AtomicU64::new(0),
             saving: AtomicBool::new(false),
+            periodic: Once::new(),
             writing: Mutex::new(()),
         }
     }
 
     /// Note a pipeline made through this cache, saving in the background
-    /// every [`SAVE_INTERVAL`].
+    /// every [`SAVE_INTERVAL`], and at most [`SAVE_PERIOD`] after it was made.
     pub(super) fn created(&'static self, device: &'static Device) {
+        if self.path.is_some() {
+            self.periodic.call_once(|| {
+                let spawned = std::thread::Builder::new()
+                    .name("metal:pipeline-cache-timer".to_owned())
+                    .spawn(move || {
+                        loop {
+                            std::thread::sleep(SAVE_PERIOD);
+                            // Cheap when nothing is new: `save` returns before
+                            // asking the driver for its data.
+                            self.save(device);
+                        }
+                    });
+                if let Err(error) = spawned {
+                    super::trace(format!("pipeline cache: no periodic save: {error}"));
+                }
+            });
+        }
         if self.unsaved.fetch_add(1, Ordering::Relaxed) + 1 < SAVE_INTERVAL
             || self.saving.swap(true, Ordering::Acquire)
         {
