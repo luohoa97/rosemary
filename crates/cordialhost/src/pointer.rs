@@ -28,8 +28,7 @@ use std::time::{Duration, Instant};
 use crate::dl::{self, Ptr};
 
 fn trace_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("ROSEMARY_TRACE_HOST").is_some())
+    crate::trace::on()
 }
 
 macro_rules! trace {
@@ -858,6 +857,13 @@ impl PointerCapture {
 /// Whether the compositor has confirmed the lock and not taken it away.
 pub fn confirmed() -> bool {
     machine(|m| m.phase()) == Phase::Locked
+}
+
+/// Where the lock is, for the development control surface's `info`: a drag
+/// that leaves the camera still reads differently at `Requested` (the
+/// compositor never answered) than at `Locked`.
+pub fn phase() -> Phase {
+    machine(|m| m.phase())
 }
 
 /// The relative motion a confirmed lock gathered since the last call.

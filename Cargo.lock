@@ -793,6 +793,7 @@ dependencies = [
 name = "cordialhost"
 version = "0.5.0"
 dependencies = [
+ "flate2",
  "libc",
 ]
 

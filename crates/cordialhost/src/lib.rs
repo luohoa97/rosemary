@@ -16,14 +16,16 @@
 //! The title bar and window title logic is portable; the window itself is
 //! Linux only.
 
+pub mod devctl;
 mod geometry;
 mod keys;
 pub mod quit;
 mod registry;
 mod title;
+pub mod trace;
 
 pub use geometry::{Change, Layout, Rect, Sizing, layout};
-pub use keys::Input;
+pub use keys::{Input, scancode_from_gdk};
 pub use quit::QuitMode;
 pub use registry::{Close, HostId, Key, Reaped, Registry, Slot};
 pub use title::{APP_ID, TITLE_BAR_ENV, TITLE_ENV, TitleBar, window_title};
