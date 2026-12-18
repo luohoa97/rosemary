@@ -193,18 +193,54 @@ fn keep_mangohud_below_header() {
         return;
     }
     let config = std::env::var("MANGOHUD_CONFIG").unwrap_or_default();
-    if config.split([',', ':']).any(|option| option.trim_start().starts_with("offset_y")) {
-        return;
-    }
     let offset = appkit::decor::hosted_overscan_height().round() as i32;
-    let joined = match config.is_empty() {
-        true => format!("offset_y={offset}"),
-        false => format!("{config},offset_y={offset}"),
+    let Some(joined) = mangohud_config_below(&config, offset) else {
+        return;
     };
     trace!("mangohud: MANGOHUD_CONFIG={joined}");
     // SAFETY: `enable` runs from the start of `main`, before the engine's
     // threads exist, like the other environment writes made there.
     unsafe { std::env::set_var("MANGOHUD_CONFIG", joined) };
+}
+
+/// `config` with `offset_y=offset` added, or `None` when it already has one.
+fn mangohud_config_below(config: &str, offset: i32) -> Option<String> {
+    if config
+        .split([',', ':'])
+        .any(|option| option.trim_start().starts_with("offset_y"))
+    {
+        return None;
+    }
+    Some(match config.is_empty() {
+        true => format!("offset_y={offset}"),
+        false => format!("{config},offset_y={offset}"),
+    })
+}
+
+#[cfg(test)]
+mod mangohud_tests {
+    use super::mangohud_config_below;
+
+    #[test]
+    fn adds_the_offset_to_an_existing_config() {
+        assert_eq!(
+            mangohud_config_below("fps,cpu_stats", 30).as_deref(),
+            Some("fps,cpu_stats,offset_y=30")
+        );
+    }
+
+    #[test]
+    fn adds_the_offset_to_an_empty_config() {
+        assert_eq!(
+            mangohud_config_below("", 30).as_deref(),
+            Some("offset_y=30")
+        );
+    }
+
+    #[test]
+    fn leaves_a_config_that_sets_its_own_offset() {
+        assert_eq!(mangohud_config_below("fps,offset_y=5", 30), None);
+    }
 }
 
 /// Whether this process hosts its windows, for the control surface.
@@ -234,7 +270,10 @@ pub(crate) fn facts() -> Option<Facts> {
     }
     let preferred = REGISTRY.with(|registry| registry.borrow().preferred());
     with_hosts(|hosts| {
-        let host = hosts.iter().find(|(id, _)| Some(*id) == preferred).map(|(_, host)| host)?;
+        let host = hosts
+            .iter()
+            .find(|(id, _)| Some(*id) == preferred)
+            .map(|(_, host)| host)?;
         let child = host.child.as_ref();
         Some(Facts {
             sdl: child.map_or(0, |child| child.sdl as usize),
@@ -781,14 +820,20 @@ fn forward_keyboard(host: &mut Host) {
     }
     let Some(child) = host.child.as_mut() else {
         if !input.is_empty() {
-            trace!("keyboard: {} item(s) dropped: the host window has no game window", input.len());
+            trace!(
+                "keyboard: {} item(s) dropped: the host window has no game window",
+                input.len()
+            );
         }
         return;
     };
     let sdl = child.sdl;
     if child.focused != active {
         child.focused = active;
-        trace!("keyboard: tell window id {} focus gained={active}", sdl3::video::window_id(sdl));
+        trace!(
+            "keyboard: tell window id {} focus gained={active}",
+            sdl3::video::window_id(sdl)
+        );
         sdl3::video::push_focus(sdl, active);
     }
     if sdl3::video::has_real_keyboard_focus(sdl) {
@@ -828,7 +873,9 @@ fn summarise(host: &Host, active: bool, taken: usize) {
         static LAST: Cell<Option<Instant>> = const { Cell::new(None) };
     }
     let due = LAST.with(|last| {
-        let due = last.get().is_none_or(|at| at.elapsed() >= Duration::from_secs(1));
+        let due = last
+            .get()
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(1));
         if due {
             last.set(Some(Instant::now()));
         }
@@ -1060,7 +1107,9 @@ mod helper_tests {
     fn a_helper_app_inside_the_player_is_not_hosted() {
         let player = "/Volumes/Host/x/RobloxPlayer.app";
         assert!(!is_nested_app(player));
-        assert!(!is_nested_app(&format!("{player}/Contents/MacOS/RobloxPlayer")));
+        assert!(!is_nested_app(&format!(
+            "{player}/Contents/MacOS/RobloxPlayer"
+        )));
         assert!(is_nested_app(&format!(
             "{player}/Contents/MacOS/RobloxMenuBar.app/Contents/MacOS/RobloxMenuBar"
         )));
