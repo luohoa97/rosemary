@@ -165,6 +165,12 @@ let
     add_needed = {
       "libwebkitgtk-6.0.so.4" = [ "librosemary-webkit.so" ];
       "libjavascriptcoregtk-6.0.so.1" = [ "librosemary-webkit.so" ];
+      # WebKit's own DT_NEEDED is not enough when GTK is opened first, as a
+      # hosted run opens it for its window: GIO is then already in the global
+      # scope, which is searched before WebKit's own, and WebKit spawns its
+      # helpers at their store paths and aborts. On the binary itself the shim
+      # is ahead of every library opened later.
+      "libexec/rosemary" = [ "librosemary-webkit.so" ];
     };
     conf = [
       "default_env.GIO_EXTRA_MODULES=@ROOT@/lib/gio/modules"
