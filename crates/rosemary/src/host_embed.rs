@@ -290,11 +290,19 @@ fn adopt(sdl: sdl3::Window, title: &CStr, size: (i32, i32)) -> bool {
             size.1,
             match slot {
                 Slot::Reuse(id) => format!("reuse waiting host {id:?}"),
+                Slot::Take(id, old) => format!("take over host {id:?} from {:#x}", old),
                 Slot::Create => "create a new host window".to_string(),
             }
         );
         let (id, created) = match slot {
             Slot::Reuse(id) => (id, false),
+            // The game's window was made again before the old one went. Same
+            // host, new subsurface: `attach` below drops the old child, which
+            // destroys its subsurface before the program destroys the surface.
+            Slot::Take(id, old) => {
+                trace!("destroy/recreate: {old:#x} -> {sdl:p}, kept in host {id:?}");
+                (id, false)
+            }
             Slot::Create => {
                 // The size the program asked for, which is all of it known.
                 let window = match HostWindow::with_title(size.0.max(1), size.1.max(1), &title) {
@@ -429,6 +437,11 @@ fn attach(host: &mut Host, sdl: sdl3::Window) -> bool {
             return false;
         }
     };
+    trace!(
+        "attach: sdl {sdl:p} wl_surface {child:p} -> host wl_surface {parent:p}; \
+         dropping the old child {:?}",
+        host.child.as_ref().map(|old| old.sdl)
+    );
     host.child = Some(Child {
         sdl,
         subsurface,
