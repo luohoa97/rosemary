@@ -453,6 +453,12 @@ unsafe extern "C" fn mouse_location(_class: Id, _sel: Sel) -> NSPoint {
 /// `+[NSEvent pressedMouseButtons]`: the buttons held right now, asked of the
 /// window system for the same reason `+mouseLocation` is.
 unsafe extern "C" fn pressed_mouse_buttons(_class: Id, _sel: Sel) -> u64 {
+    // A scripted pointer's buttons are the ones its events pressed: SDL's own
+    // state never saw them, and answering it would release every scripted
+    // drag the moment the program polled.
+    if crate::script::pointer().is_some() {
+        return crate::button::pressed_mask(crate::event::pressed_buttons());
+    }
     sdl3::video::global_mouse_state().map_or(0, |(_, _, mask)| crate::button::pressed_mask(mask))
 }
 
