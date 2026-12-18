@@ -1,0 +1,161 @@
+name: cordial-release
+
+# The fork's own release: the AppImage for both architectures and nothing
+# else. release.yml is upstream's and is left alone so this branch rebases
+# cleanly; see docs/cordial-fork.md.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cordial-release-${{ github.ref }}
+
+jobs:
+  launcher:
+    name: launcher tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          rustc --edition 2024 --test crates/launcher/src/main.rs -o launcher-tests
+          ./launcher-tests
+
+  build:
+    name: AppImage (${{ matrix.arch }})
+    needs: launcher
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            access-tokens = github.com=${{ github.token }}
+
+      # Read-only without CACHIX_AUTH_TOKEN, which this fork does not have to
+      # set; a cold cache only makes the build slower.
+      - uses: cachix/cachix-action@v16
+        with:
+          name: rosemary
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+      - name: Build Rosemary AppImage
+        run: nix build --print-build-logs -o result-appimage .#rosemary-appimage
+
+      # Sorted entries and SOURCE_DATE_EPOCH make the squashfs reproducible;
+      # a difference here means the download is not.
+      - name: Check determinism
+        run: nix build --print-build-logs --rebuild .#rosemary-appimage
+
+      # A stock Ubuntu runner has an older glibc than the bundle's, so this
+      # also runs the bundled glibc with no Nix store reachable.
+      - name: Test
+        run: |
+          set -euo pipefail
+          export HOME="$RUNNER_TEMP/home" ROSEMARY_PREFIX_SETUP=none
+          mkdir -p "$HOME"
+          out=$(APPIMAGE_EXTRACT_AND_RUN=1 ./result-appimage run /nonexistent 2>&1 || true)
+          echo "$out"
+          grep -q "No such file" <<<"$out"
+
+      - name: Collect
+        id: collect
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          name="Rosemary-${version}-${{ matrix.arch }}"
+          mkdir dist
+          cp result-appimage "dist/${name}.AppImage"
+          chmod u+w dist/*
+          # The bundle's own record of where every vendored file came from.
+          APPIMAGE_EXTRACT_AND_RUN=1 ./result-appimage --appimage-extract share/doc/rosemary/SOURCES.yaml >/dev/null
+          cp squashfs-root/share/doc/rosemary/SOURCES.yaml "dist/${name}.SOURCES.yaml"
+          (cd dist && sha256sum -- * | tee SHA256SUMS.${{ matrix.arch }})
+          echo "name=${name}" >> "$GITHUB_OUTPUT"
+
+      - name: Attest
+        id: attest
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/*.AppImage
+
+      - name: Copy attestation to the correct directory
+        run: cp '${{ steps.attest.outputs.bundle-path }}' 'dist/${{ steps.collect.outputs.name }}.intoto.jsonl'
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.collect.outputs.name }}
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+
+      # A tag that disagrees with the version in the file names would publish
+      # files that claim to be a different release.
+      - name: Tag matches version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          test "${GITHUB_REF#refs/tags/}" = "v${version}" || {
+            echo "::error::tag ${GITHUB_REF#refs/tags/} does not match workspace version ${version}"
+            exit 1
+          }
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Combine checksums
+        run: |
+          cd dist
+          cat SHA256SUMS.* | sort -k2 > SHA256SUMS
+          rm SHA256SUMS.*
+          sha256sum --check SHA256SUMS
+
+      - name: Attest
+        id: attest
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/SHA256SUMS
+
+      - run: cp '${{ steps.attest.outputs.bundle-path }}' dist/release.intoto.jsonl
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
