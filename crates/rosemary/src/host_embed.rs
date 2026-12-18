@@ -146,22 +146,40 @@ fn dialogs_open(open: bool) {
     // Applied now if the hosts are free, and by the next pump if not.
     HOSTS.with(|hosts| {
         if let Ok(mut hosts) = hosts.try_borrow_mut() {
-            hosts.iter_mut().for_each(|(_, host)| stack(host));
+            hosts.iter_mut().for_each(|(_, host)| {
+                if stack(host) {
+                    commit_parent(host);
+                }
+            });
         }
     });
 }
 
-/// Put the canvas above the window, or below it for a dialog.
-fn stack(host: &mut Host) {
-    let (Some(child), Some(parent)) = (host.child.as_mut(), host.window.wl_surface()) else {
+/// Commit the host's surface now, so that pending subsurface state latches
+/// whether or not GTK has anything to repaint. See `Subsurface::commit_parent`.
+fn commit_parent(host: &Host) {
+    let (Some(child), Some(parent)) = (host.child.as_ref(), host.window.wl_surface()) else {
         return;
+    };
+    let _commits = sdl3::compositor::guard();
+    // SAFETY: the host window's own surface, which the child is a subsurface of.
+    unsafe { child.subsurface.commit_parent(parent) };
+}
+
+/// Put the canvas above the window, or below it for a dialog. True when that
+/// was a change.
+fn stack(host: &mut Host) -> bool {
+    let (Some(child), Some(parent)) = (host.child.as_mut(), host.window.wl_surface()) else {
+        return false;
     };
     let _commits = sdl3::compositor::guard();
     // SAFETY: the host window's own surface, which the child was made a
     // subsurface of and which outlives it.
-    if unsafe { child.subsurface.place(parent, !DIALOG_UP.get()) } {
+    let changed = unsafe { child.subsurface.place(parent, !DIALOG_UP.get()) };
+    if changed {
         host.window.queue_commit();
     }
+    changed
 }
 
 /// Open the first host window and give SDL its connection. Runs inside the
@@ -341,10 +359,13 @@ fn attach(host: &mut Host, sdl: sdl3::Window) -> bool {
         eprintln!("rosemary: host: SDL is not on the host window's Wayland connection");
         return false;
     }
+    // Where the canvas is now, so the child never sits at (0, 0) over the
+    // header bar while it waits for the first `place`.
+    let at = host.window.canvas_rect().map_or((0, 0), |rect| (rect.x, rect.y));
     let _commits = sdl3::compositor::guard();
     // SAFETY: three live objects on one connection; the child has no role,
     // as it was made for this, and the host window outlives it.
-    let subsurface = match unsafe { Subsurface::new(display, parent, child) } {
+    let subsurface = match unsafe { Subsurface::new(display, parent, child, at) } {
         Ok(subsurface) => subsurface,
         Err(why) => {
             eprintln!("rosemary: host: no subsurface ({why})");
@@ -361,7 +382,9 @@ fn attach(host: &mut Host, sdl: sdl3::Window) -> bool {
     if host.window.is_fullscreen() {
         sdl3::video::set_hosted_fullscreen(sdl, true);
     }
-    place(host);
+    if place(host) {
+        commit_parent(host);
+    }
     true
 }
 
@@ -372,15 +395,26 @@ fn attach(host: &mut Host, sdl: sdl3::Window) -> bool {
 /// window not resizing at all: a window going from tiled to floating gains a
 /// shadow, which moves the surface's origin and so the canvas inside it. The
 /// request only takes effect when the host's surface next commits, and GTK
-/// committed the new layout before this heard of it, so a change asks for one.
-fn place(host: &mut Host) {
+/// committed the new layout before this heard of it, so a change commits it
+/// here: asking GTK to repaint is not the same as GTK committing.
+///
+/// The first placement always sends the position, whatever the bookkeeping
+/// says: a position that was set and never committed does not display, and a
+/// canvas that happens to start where the subsurface already believes it is
+/// would otherwise never be sent at all (Cordial's `EVER_PLACED`). True when
+/// the host's surface needs a commit.
+fn place(host: &mut Host) -> bool {
     let (Some(child), Some(rect)) = (host.child.as_mut(), host.window.canvas_rect()) else {
-        return;
+        return false;
     };
+    let first = child.placed.is_none();
     let change = rect.change_from(child.placed);
     let _commits = sdl3::compositor::guard();
-    if change.moved && child.subsurface.set_position(rect.x, rect.y) {
+    let mut commit = false;
+    if change.moved || first {
+        child.subsurface.set_position(rect.x, rect.y);
         host.window.queue_commit();
+        commit = true;
     }
     child.placed = Some(rect);
     // Not only on a change: SDL is asked again until it reports the size.
@@ -391,6 +425,7 @@ fn place(host: &mut Host) {
     {
         sdl3::video::set_window_size(child.sdl, size.0, size.1);
     }
+    commit
 }
 
 /// One turn of the host's own event loop, with the program's pump.
@@ -447,8 +482,11 @@ fn pump() {
                 }
             }
             if let Some(host) = host_mut(&mut hosts, id) {
-                place(host);
-                stack(host);
+                let placed = place(host);
+                let stacked = stack(host);
+                if placed || stacked {
+                    commit_parent(host);
+                }
             }
         }
         publish_parent(&hosts);
