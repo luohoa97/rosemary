@@ -1,5 +1,5 @@
 //! A development control surface: a Unix socket that drives the game's input
-//! through SDL's own event queue and photographs what it presented, so an
+//! through appkit's own event delivery and photographs what it presented, so an
 //! agent can test a hosted Rosemary game without a person at the keyboard.
 //!
 //! Cordial's Android runtime has had one since 2026-08-21 (its ADR-019), and
@@ -10,12 +10,15 @@
 //! showed, and a camera drag that dies after a teleport could only be
 //! reproduced by a hand on the mouse.
 //!
-//! **Input goes into SDL's queue, never the compositor's.** `ydotool`, the
+//! **Input goes to appkit, never to the compositor.** `ydotool`, the
 //! RemoteDesktop portal and every other compositor-level injector land on
-//! whatever has focus, which is the developer's own session. Pushed events
-//! reach appkit exactly as SDL's own do, and a drag while the host holds the
-//! pointer capture goes through `sdl3::hosted_pointer::deliver`, the door the
-//! host's own relative motion uses, so the camera path is the one exercised.
+//! whatever has focus, which is the developer's own session. It is handed to
+//! `appkit::event::deliver` through `appkit::script::drive`, the path scripted
+//! input takes, which also makes the pointer the program reads back the one it
+//! was sent. Pushing into SDL's queue was tried first and a click did nothing:
+//! SDL's pointer state never sees a pushed event. A drag while the host holds
+//! the pointer capture aims its deltas at the captured window's frozen point,
+//! as the host's own relative motion does, so the camera path is exercised.
 //!
 //! **Everything that touches SDL or GTK runs on the video thread**, from the
 //! program's event pump (`appkit::event::add_pump_hook`): the socket's thread
@@ -48,8 +51,6 @@ const SHOT_WAIT: Duration = Duration::from_secs(5);
 const DRAG_SETTLE: Duration = Duration::from_millis(150);
 /// Between the increments of a touchpad scroll.
 const SCROLL_INTERVAL: Duration = Duration::from_millis(16);
-/// `SDL_KMOD_LSHIFT`.
-const LSHIFT: u16 = 0x0001;
 
 /// One thing for the video thread to do.
 enum Op {
@@ -82,6 +83,11 @@ enum Op {
     Key {
         evdev: u32,
         down: bool,
+        modifiers: u16,
+    },
+    /// Press and release, with the text the key types between them.
+    Tap {
+        evdev: u32,
         modifiers: u16,
     },
     /// One character, as the key that types it and the text it commits.
@@ -336,24 +342,7 @@ fn handle(line: &str) -> String {
                         modifiers,
                     },
                 ),
-                None => {
-                    queue(
-                        now,
-                        Op::Key {
-                            evdev,
-                            down: true,
-                            modifiers,
-                        },
-                    );
-                    queue(
-                        now,
-                        Op::Key {
-                            evdev,
-                            down: false,
-                            modifiers,
-                        },
-                    );
-                }
+                None => queue(now, Op::Tap { evdev, modifiers }),
             }
             "ok".into()
         }
@@ -600,13 +589,21 @@ fn run(op: Op) {
         eprintln!("rosemary: devctl: the program has no window to send input to; dropped");
         return;
     };
+    let id = sdl3::video::window_id(window);
+    // Through appkit's scripted-input path rather than SDL's queue: SDL's own
+    // pointer and button state never sees a pushed event, so the program read
+    // the pointer back at 0,0 with nothing held and a pushed click did nothing.
+    // See `appkit::script::drive`.
+    use appkit::script::drive;
     match op {
         Op::Move { x, y } => {
             let at = point(window, (x, y));
             let mut pointer = lock(&POINTER);
             let delta = (at.0 - pointer.0.0, at.1 - pointer.0.1);
-            sdl3::video::push_mouse_motion(window, at, delta, pointer.1);
             pointer.0 = at;
+            let buttons = pointer.1;
+            drop(pointer);
+            drive::motion(id, at.0, at.1, delta, buttons);
         }
         Op::Button {
             x,
@@ -622,24 +619,28 @@ fn run(op: Op) {
                 false => pointer.1 &= !sdl3::mouse::mask(button),
             }
             pointer.0 = at;
-            sdl3::video::push_mouse_button(window, button, down, clicks, at);
+            drop(pointer);
+            drive::button(id, button, down, clicks, at.0, at.1);
         }
         Op::Step { x, y, stats } => {
             let at = point(window, (x, y));
             let mut pointer = lock(&POINTER);
             let delta = (at.0 - pointer.0.0, at.1 - pointer.0.1);
             pointer.0 = at;
+            let buttons = pointer.1;
+            drop(pointer);
             // The host's capture, when it holds one: the deltas go in at the
-            // game's frozen cursor point, exactly as the host's own relative
-            // motion does. Otherwise SDL's ordinary motion, deltas and all.
+            // game's frozen cursor point, where the host's own relative motion
+            // goes (`sdl3::hosted_pointer::deliver`), with the buttons this
+            // drag holds, which SDL's state does not know. Otherwise ordinary
+            // motion, deltas and all.
             match sdl3::hosted_pointer::captured() {
-                Some(_) => {
-                    drop(pointer);
-                    sdl3::hosted_pointer::deliver(delta.0, delta.1);
+                Some((captured, frozen)) => {
+                    drive::motion(captured, frozen.0, frozen.1, delta, buttons);
                     stats.captured.fetch_add(1, Ordering::Relaxed);
                 }
                 None => {
-                    sdl3::video::push_mouse_motion(window, at, delta, pointer.1);
+                    drive::motion(id, at.0, at.1, delta, buttons);
                     stats.absolute.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -653,43 +654,43 @@ fn run(op: Op) {
                 sdl3::video::relative_mouse_mode(window),
             ));
         }
+        // A fraction of a notch is what a touchpad sends, as SDL's own
+        // translation decides.
         Op::Wheel { dx, dy } => {
-            let at = lock(&POINTER).0;
-            sdl3::video::push_mouse_wheel(window, (dx, dy), at);
+            let precise = dx.fract() != 0.0 || dy.fract() != 0.0;
+            drive::wheel(id, dx, dy, precise);
         }
         Op::Key {
             evdev,
             down,
             modifiers,
-        } => key(window, evdev, down, modifiers),
-        Op::Char(c) => match devctl::typed(c) {
-            Some((evdev, shift)) => {
-                let modifiers = if shift { LSHIFT } else { 0 };
-                key(window, evdev, true, modifiers);
-                if sdl3::video::text_input_active(window) {
-                    sdl3::video::push_text(window, &c.to_string());
-                }
-                key(window, evdev, false, modifiers);
+        } => {
+            if let Some((scancode, keycode)) = key(evdev) {
+                drive::key(id, scancode, keycode, modifiers, down);
             }
-            // No US key types it: the text alone, as an input method commits.
-            None => {
-                sdl3::video::push_text(window, &c.to_string());
+        }
+        Op::Tap { evdev, modifiers } => {
+            if let Some((scancode, keycode)) = key(evdev) {
+                drive::tap(id, scancode, keycode, modifiers);
             }
-        },
+        }
+        Op::Char(c) => drive::character(id, c),
         Op::Query(..) => unreachable!("answered above"),
     }
 }
 
 /// A key by evdev code, as SDL's keyboard would report it: the scancode the
 /// host's own key path gives it, and the keycode SDL's keymap has for that.
-fn key(window: sdl3::Window, evdev: u32, down: bool, modifiers: u16) {
+fn key(evdev: u32) -> Option<(u32, u32)> {
     let scancode = cordialhost::scancode_from_gdk(evdev + 8);
     if scancode == 0 {
         eprintln!("rosemary: devctl: evdev {evdev} has no SDL scancode here; dropped");
-        return;
+        return None;
     }
-    let key = sdl3::video::key_from_scancode(scancode, 0).unwrap_or(0);
-    sdl3::video::push_key(window, scancode, key, modifiers, down, false);
+    Some((
+        scancode,
+        sdl3::video::key_from_scancode(scancode, 0).unwrap_or(0),
+    ))
 }
 
 fn answer(query: Query, reply: &mpsc::Sender<String>) -> String {
@@ -768,7 +769,7 @@ fn answer(query: Query, reply: &mpsc::Sender<String>) -> String {
             let pushed = *lock(&POINTER);
             format!(
                 "ok capture={:?} captured={} relative_mode={} sdl_pointer={x},{y} sdl_buttons={buttons:#x} \
-                 pushed_pointer={},{} pushed_buttons={:#x} lock_on_toplevel={}",
+                 pushed_pointer={},{} pushed_buttons={:#x} program_pointer={} lock_on_toplevel={}",
                 cordialhost::pointer::phase(),
                 sdl3::hosted_pointer::captured().map_or_else(
                     || "none".into(),
@@ -778,6 +779,9 @@ fn answer(query: Query, reply: &mpsc::Sender<String>) -> String {
                 pushed.0.0,
                 pushed.0.1,
                 pushed.1,
+                // What `+[NSEvent mouseLocation]` answers the program, on the
+                // desktop: SDL's state is not, once devctl has moved it.
+                appkit::script::pointer().map_or_else(|| "sdl".into(), |(x, y)| format!("{x},{y}")),
                 cordialhost::pointer::lock_on_toplevel(),
             )
         }

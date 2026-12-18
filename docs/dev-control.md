@@ -83,8 +83,10 @@ Linux evdev codes; modifiers are `SDL_Keymod` bits.
 
 - A window that presents by CPU readback rather than through Vulkan is never
   captured: `screenshot` times out after five seconds and says so.
-- Input goes into SDL's queue, never the compositor's, so it does not move the
-  real cursor. A pointer capture the compositor never confirms still takes
+- Input goes to appkit's own event delivery (the path `ROSEMARY_DEBUG_INPUT`
+  scripts take), never the compositor's, so it does not move the real cursor.
+  Once devctl has moved the pointer, `+[NSEvent mouseLocation]` answers where
+  devctl put it until the real mouse moves again. A pointer capture the compositor never confirms still takes
   `drag` motion, because the host has asked for the lock (`capture=Requested`
   in `info`); a real drag in that state would not.
 - Replies that need the game's main thread (`window`, `fullscreen`, `drag`,
