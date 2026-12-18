@@ -391,6 +391,43 @@ pub(crate) fn guest_titlebar() -> GuestTitlebar {
     })
 }
 
+/// `ROSEMARY_GUEST_NO_FULLSIZE=1`, hosted only: the guest is shown the window
+/// it gets in a game, where Full Size Content, a transparent titlebar and a
+/// hidden title are all absent, and which draws no row of its own. The cleaned
+/// values are what is stored, so the inset and decor logic sees them too.
+pub(crate) fn no_fullsize_mask(on: bool, mask: usize) -> usize {
+    match on {
+        true => mask & !crate::window::style::FULL_SIZE_CONTENT,
+        false => mask,
+    }
+}
+
+pub(crate) fn no_fullsize_transparent(on: bool, flag: bool) -> bool {
+    flag && !on
+}
+
+pub(crate) fn no_fullsize_visibility(on: bool, visibility: isize) -> isize {
+    match on {
+        true => 0,
+        false => visibility,
+    }
+}
+
+/// Whether the variant is on: read once, named once under
+/// `ROSEMARY_TRACE_HOST`, and never outside a host.
+pub(crate) fn guest_no_fullsize() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = hosted() && std::env::var("ROSEMARY_GUEST_NO_FULLSIZE").as_deref() == Ok("1");
+        if on && sdl3::trace_host() {
+            eprintln!(
+                "rosemary: host: guest full-size content, transparent titlebar and hidden title are refused"
+            );
+        }
+        on
+    })
+}
+
 /// The titlebar height a window reports to the guest: [`overlaid_titlebar_height`]
 /// outside a host, and under one the theme's height only when the variant
 /// asks for it. Nothing here reserves a row or is painted.
@@ -2494,6 +2531,22 @@ mod tests {
         };
         assert_eq!(rows(Config::EMBEDDED, &facts), (0.0, 0.0));
         assert!(rows(Config::parse(None, None), &facts).0 > 0.0);
+    }
+
+    #[test]
+    fn no_fullsize_clears_exactly_the_three_things_a_game_window_lacks() {
+        use crate::window::style;
+        let mask = 0x800f;
+        assert_eq!(no_fullsize_mask(true, mask), 0xf);
+        assert_eq!(no_fullsize_mask(true, 0xf), 0xf);
+        assert_eq!(no_fullsize_mask(false, mask), mask);
+        let other = style::TITLED | style::FULL_SCREEN;
+        assert_eq!(no_fullsize_mask(true, other), other);
+        assert!(!no_fullsize_transparent(true, true));
+        assert!(no_fullsize_transparent(false, true));
+        assert!(!no_fullsize_transparent(false, false));
+        assert_eq!(no_fullsize_visibility(true, 1), 0);
+        assert_eq!(no_fullsize_visibility(false, 1), 1);
     }
 
     #[test]
