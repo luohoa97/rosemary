@@ -357,6 +357,7 @@ struct Api {
     SDL_StartTextInput: Option<unsafe extern "C" fn(Window) -> bool>,
     SDL_StopTextInput: Option<unsafe extern "C" fn(Window) -> bool>,
     SDL_TextInputActive: Option<unsafe extern "C" fn(Window) -> bool>,
+    SDL_GetKeyboardFocus: Option<unsafe extern "C" fn() -> Window>,
     SDL_SetTextInputArea: Option<unsafe extern "C" fn(Window, *const Rect, c_int) -> bool>,
     SDL_HideCursor: Option<unsafe extern "C" fn() -> bool>,
     SDL_ShowCursor: Option<unsafe extern "C" fn() -> bool>,
@@ -614,6 +615,7 @@ fn api() -> Option<&'static Api> {
             SDL_StartTextInput,
             SDL_StopTextInput,
             SDL_TextInputActive,
+            SDL_GetKeyboardFocus,
             SDL_SetTextInputArea,
             SDL_HideCursor,
             SDL_ShowCursor,
@@ -2449,6 +2451,133 @@ pub mod video {
             .copy_from_slice(&window_id(window).to_ne_bytes());
         // SAFETY: an event of SDL's own size, which SDL copies.
         unsafe { push(&mut raw) }
+    }
+
+    /// Whether SDL itself holds keyboard focus on `window`, which is to say
+    /// its own `wl_keyboard` is delivering that window's keys and a host that
+    /// forwards them as well would type everything twice.
+    pub fn has_real_keyboard_focus(window: Window) -> bool {
+        let Some(focus) = api().and_then(|api| api.SDL_GetKeyboardFocus) else {
+            return false;
+        };
+        // SAFETY: takes no arguments and returns a window or null.
+        let held = unsafe { focus() };
+        !held.is_null() && held == window
+    }
+
+    /// Queue a key event for `window`, as SDL's keyboard would. For a host
+    /// that gets the keys and the window does not: a `wl_subsurface` is never
+    /// given `wl_keyboard.enter`, so SDL sees nothing typed at it.
+    pub fn push_key(
+        window: Window,
+        scancode: u32,
+        key: u32,
+        modifiers: u16,
+        down: bool,
+        repeat: bool,
+    ) -> bool {
+        let Some(push) = api().and_then(|api| api.SDL_PushEvent) else {
+            return false;
+        };
+        let kind = match down {
+            true => event_type::KEY_DOWN,
+            false => event_type::KEY_UP,
+        };
+        let e = KeyboardEvent {
+            kind,
+            reserved: 0,
+            timestamp: 0,
+            window: window_id(window),
+            which: 0,
+            scancode,
+            key,
+            modifiers,
+            raw: 0,
+            down,
+            repeat,
+        };
+        // SAFETY: a plain-data structure no larger than the union, which SDL
+        // copies; SDL stamps the time.
+        unsafe { push_member(push, &e) }
+    }
+
+    /// Queue committed text for `window`, when it has asked for text. SDL
+    /// copies the string.
+    pub fn push_text(window: Window, text: &str) -> bool {
+        if !text_input_active(window) {
+            return false;
+        }
+        let Some(push) = api().and_then(|api| api.SDL_PushEvent) else {
+            return false;
+        };
+        let text = std::ffi::CString::new(text.replace('\0', "")).unwrap_or_default();
+        let e = TextInputEvent {
+            kind: event_type::TEXT_INPUT,
+            reserved: 0,
+            timestamp: 0,
+            window: window_id(window),
+            text: text.as_ptr(),
+        };
+        // SAFETY: as `push_key`; `text` outlives the call, and SDL copies the
+        // string into its own storage as it queues the event.
+        unsafe { push_member(push, &e) }
+    }
+
+    /// Queue the input method's uncommitted text for `window`, with the
+    /// cursor at `start` characters. Empty text clears it.
+    pub fn push_text_editing(window: Window, text: &str, start: i32) -> bool {
+        if !text_input_active(window) {
+            return false;
+        }
+        let Some(push) = api().and_then(|api| api.SDL_PushEvent) else {
+            return false;
+        };
+        let text = std::ffi::CString::new(text.replace('\0', "")).unwrap_or_default();
+        let e = TextEditingEvent {
+            kind: event_type::TEXT_EDITING,
+            reserved: 0,
+            timestamp: 0,
+            window: window_id(window),
+            text: text.as_ptr(),
+            start,
+            length: 0,
+        };
+        // SAFETY: as `push_text`.
+        unsafe { push_member(push, &e) }
+    }
+
+    /// Tell `window` it has the keyboard, or has lost it, as the host's own
+    /// focus changes.
+    pub fn push_focus(window: Window, gained: bool) -> bool {
+        push_window_event(
+            match gained {
+                true => event_type::WINDOW_FOCUS_GAINED,
+                false => event_type::WINDOW_FOCUS_LOST,
+            },
+            window,
+        )
+    }
+
+    /// Queue `member`, which is one of SDL's event structures.
+    ///
+    /// # Safety
+    ///
+    /// `T` must be the structure its first field's event type names.
+    unsafe fn push_member<T: Copy>(
+        push: unsafe extern "C" fn(*mut super::Event) -> bool,
+        member: &T,
+    ) -> bool {
+        assert!(size_of::<T>() <= 128, "an event member is inside the union");
+        let mut raw = super::Event::default();
+        // SAFETY: the caller's contract; the copy fits, as asserted.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                member as *const T as *const u8,
+                raw.bytes.as_mut_ptr(),
+                size_of::<T>(),
+            );
+            push(&mut raw)
+        }
     }
 
     /// End a [`wait_for_event`] on another thread, with an event of no

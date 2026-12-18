@@ -10,8 +10,8 @@
 //! GTK objects are not thread safe: build and use this on the thread that
 //! initialised GTK, which is the one SDL's video runs on.
 
-use std::cell::Cell;
-use std::ffi::{c_int, c_void};
+use std::cell::{Cell, RefCell};
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use crate::dl::Ptr;
 use crate::geometry::{self, Rect};
 use crate::gtk::{self, Api, CairoRectInt, GrapheneRect};
+use crate::keys::{self, Input};
 use crate::title::{APP_ID, TitleBar, window_title};
 
 /// How tall the header bar is before GTK has laid it out, so the first
@@ -91,6 +92,29 @@ pub struct HostWindow {
     title_bar: TitleBar,
     /// What the window was last seen to be, for [`Self::take_fullscreen_change`].
     fullscreen: Cell<bool>,
+    /// What GTK's callbacks fill and [`Self::take_input`] empties. Boxed so
+    /// that GTK's callbacks have an address that does not move with `Self`.
+    keyboard: *mut Keyboard,
+}
+
+/// The keyboard of one host window: the input method and what it and the
+/// key controller have heard.
+///
+/// A compositor sends `wl_keyboard.enter` to the toplevel and never to its
+/// subsurface, so SDL's keyboard on the game's window gets nothing, and the
+/// host forwards what GTK hears instead. Adapted from Cordial's
+/// `x11_editor.rs` key controller (GPL-3.0-or-later, same author), with the
+/// input method added: Cordial's own text goes through GTK's text widgets.
+struct Keyboard {
+    api: &'static Api,
+    context: Ptr,
+    heard: RefCell<Vec<Input>>,
+    /// Set while a key is being offered to the input method: what it commits
+    /// then belongs after that key, not before it.
+    committed: RefCell<Option<Vec<String>>>,
+    /// Hardware keycodes held, which is how a repeat is told from a press.
+    held: RefCell<Vec<u32>>,
+    active: Cell<bool>,
 }
 
 /// GTK's process-wide setup, once: the first window does it and the rest share
@@ -216,6 +240,18 @@ impl HostWindow {
             (api.gtk_window_present)(window);
             (window, toolbar, canvas, anchor)
         };
+        let keyboard = Box::into_raw(Box::new(Keyboard {
+            api,
+            context: std::ptr::null_mut(),
+            heard: RefCell::new(Vec::new()),
+            committed: RefCell::new(None),
+            held: RefCell::new(Vec::new()),
+            active: Cell::new(false),
+        }));
+        // SAFETY: GTK is initialised and `keyboard` is leaked until `Drop`,
+        // which destroys the window and the context, and so every connection
+        // to it, before freeing it.
+        unsafe { Keyboard::attach(keyboard, window) };
         let host = Self {
             api,
             window,
@@ -224,6 +260,7 @@ impl HostWindow {
             anchor,
             title_bar,
             fullscreen: Cell::new(false),
+            keyboard,
         };
         host.wait_until_mapped(Duration::from_secs(5))?;
         Ok(host)
@@ -387,6 +424,38 @@ impl HostWindow {
         CLOSE_REQUESTS.take(self.window as usize)
     }
 
+    /// What was typed at the window since the last call, in order.
+    pub fn take_input(&self) -> Vec<Input> {
+        // SAFETY: made in `with_title` and freed in `Drop`.
+        let keyboard = unsafe { &*self.keyboard };
+        std::mem::take(&mut *keyboard.heard.borrow_mut())
+    }
+
+    /// Whether the window has the keyboard. The input method is told as it
+    /// changes, and keys held when it is lost are let go of.
+    pub fn is_active(&self) -> bool {
+        // SAFETY: a live window; and `keyboard` as in `take_input`.
+        let (now, keyboard) = unsafe {
+            (
+                (self.api.gtk_window_is_active)(self.window) != 0,
+                &*self.keyboard,
+            )
+        };
+        if keyboard.active.replace(now) != now {
+            // SAFETY: a live context.
+            unsafe {
+                match now {
+                    true => (self.api.gtk_im_context_focus_in)(keyboard.context),
+                    false => (self.api.gtk_im_context_focus_out)(keyboard.context),
+                }
+            }
+            if !now {
+                keyboard.held.borrow_mut().clear();
+            }
+        }
+        now
+    }
+
     /// Ask the compositor to make the window full screen, or take it back.
     /// The window is full screen when [`Self::take_fullscreen_change`] says
     /// so, which is when the compositor has acted and not before.
@@ -451,13 +520,174 @@ impl HostWindow {
     }
 }
 
+impl Keyboard {
+    /// Put a key controller on `window` and an input method behind it.
+    ///
+    /// # Safety
+    ///
+    /// `this` is the leaked box, and GTK is initialised.
+    unsafe fn attach(this: *mut Keyboard, window: Ptr) {
+        // SAFETY: the caller's contract; nothing else holds `this` yet.
+        let api = unsafe { (*this).api };
+        // SAFETY: GTK objects made and connected here; the callbacks have the
+        // prototypes their signals declare.
+        unsafe {
+            let context = (api.gtk_im_multicontext_new)();
+            (*this).context = context;
+            (api.gtk_im_context_set_client_widget)(context, window);
+            gtk::connect_with(api, context, c"commit", commit as Ptr, this as Ptr);
+            gtk::connect_with(
+                api,
+                context,
+                c"preedit-changed",
+                preedit_changed as Ptr,
+                this as Ptr,
+            );
+            // Capture, so a key reaches the game before GTK's own shortcuts
+            // and focus movement can take it.
+            let keys = (api.gtk_event_controller_key_new)();
+            (api.gtk_event_controller_set_propagation_phase)(keys, 1);
+            gtk::connect_with(api, keys, c"key-pressed", key_pressed as Ptr, this as Ptr);
+            gtk::connect_with(api, keys, c"key-released", key_released as Ptr, this as Ptr);
+            (api.gtk_widget_add_controller)(window, keys);
+        }
+    }
+
+    /// One key, offered to the input method first. What it commits for the
+    /// key goes after it, where SDL's own text events sit, because the
+    /// consumer takes a key's text from the event queued behind it.
+    ///
+    /// A key the input method took without committing is composing, and is
+    /// not delivered: a Backspace that edits the preedit must not also delete
+    /// what is already typed.
+    unsafe fn key(&self, controller: Ptr, keyval: u32, keycode: u32, state: u32, down: bool) {
+        let api = self.api;
+        *self.committed.borrow_mut() = Some(Vec::new());
+        // SAFETY: the event GTK is delivering, or null.
+        let taken = unsafe {
+            let event = (api.gtk_event_controller_get_current_event)(controller);
+            !event.is_null() && (api.gtk_im_context_filter_keypress)(self.context, event) != 0
+        };
+        let texts = self.committed.borrow_mut().take().unwrap_or_default();
+        let scancode = keys::scancode_from_gdk(keycode);
+        let repeat = {
+            let mut held = self.held.borrow_mut();
+            match down {
+                true if held.contains(&keycode) => true,
+                true => {
+                    held.push(keycode);
+                    false
+                }
+                false => {
+                    held.retain(|held| *held != keycode);
+                    false
+                }
+            }
+        };
+        let mut heard = self.heard.borrow_mut();
+        if !(taken && down && texts.is_empty()) {
+            heard.push(Input::Key {
+                scancode,
+                key: keys::keycode_from_keyval(keyval, scancode),
+                modifiers: keys::modifiers(state, scancode, down),
+                down,
+                repeat,
+            });
+        }
+        heard.extend(texts.into_iter().map(Input::Text));
+    }
+}
+
+/// `GtkEventControllerKey::key-pressed`. TRUE: the game has the key, and
+/// GTK's shortcuts do not.
+unsafe extern "C" fn key_pressed(
+    controller: Ptr,
+    keyval: u32,
+    keycode: u32,
+    state: u32,
+    data: Ptr,
+) -> c_int {
+    // SAFETY: `data` is the window's `Keyboard`, which outlives the signal.
+    unsafe { (*(data as *const Keyboard)).key(controller, keyval, keycode, state, true) };
+    1
+}
+
+/// `GtkEventControllerKey::key-released`.
+unsafe extern "C" fn key_released(
+    controller: Ptr,
+    keyval: u32,
+    keycode: u32,
+    state: u32,
+    data: Ptr,
+) {
+    // SAFETY: as `key_pressed`.
+    unsafe { (*(data as *const Keyboard)).key(controller, keyval, keycode, state, false) };
+}
+
+/// `GtkIMContext::commit`: text, composed or typed.
+unsafe extern "C" fn commit(_context: Ptr, text: *const c_char, data: Ptr) {
+    if text.is_null() {
+        return;
+    }
+    // SAFETY: `data` as above; GTK's string for the length of the call.
+    let (keyboard, text) = unsafe {
+        (
+            &*(data as *const Keyboard),
+            CStr::from_ptr(text).to_string_lossy().into_owned(),
+        )
+    };
+    match keyboard.committed.borrow_mut().as_mut() {
+        Some(texts) => texts.push(text),
+        // Not for a key: an input method's own candidate window.
+        None => keyboard.heard.borrow_mut().push(Input::Text(text)),
+    }
+}
+
+/// `GtkIMContext::preedit-changed`.
+unsafe extern "C" fn preedit_changed(context: Ptr, data: Ptr) {
+    // SAFETY: `data` as above.
+    let keyboard = unsafe { &*(data as *const Keyboard) };
+    let api = keyboard.api;
+    let mut text: *mut c_char = std::ptr::null_mut();
+    let mut cursor: c_int = 0;
+    // SAFETY: out parameters of the right types; the attributes are optional,
+    // and the string is the caller's to free.
+    let text = unsafe {
+        (api.gtk_im_context_get_preedit_string)(
+            context,
+            &mut text,
+            std::ptr::null_mut(),
+            &mut cursor,
+        );
+        if text.is_null() {
+            String::new()
+        } else {
+            let owned = CStr::from_ptr(text).to_string_lossy().into_owned();
+            (api.g_free)(text as Ptr);
+            owned
+        }
+    };
+    keyboard
+        .heard
+        .borrow_mut()
+        .push(Input::Preedit { text, cursor });
+}
+
 impl Drop for HostWindow {
     fn drop(&mut self) {
         // A close pressed in the same turn the window goes would otherwise
         // wait for an address a later window may be given.
         CLOSE_REQUESTS.take(self.window as usize);
-        // SAFETY: the window this made; destroying it frees its children.
-        unsafe { (self.api.gtk_window_destroy)(self.window) };
+        // SAFETY: the window this made; destroying it frees its children and
+        // its key controller, and the context is let go of first, so nothing
+        // calls back into the `Keyboard` that is freed after.
+        unsafe {
+            let context = (*self.keyboard).context;
+            (self.api.gtk_im_context_set_client_widget)(context, std::ptr::null_mut());
+            (self.api.g_object_unref)(context);
+            (self.api.gtk_window_destroy)(self.window);
+            drop(Box::from_raw(self.keyboard));
+        }
     }
 }
 
