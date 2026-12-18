@@ -2500,8 +2500,58 @@ pub mod video {
         queued
     }
 
+    /// How many pushed strings are kept alive. SDL's queue holds 65535 events
+    /// at most, but a string is only read within a pump or two of being
+    /// pushed, so this is generous.
+    const PUSHED_TEXT_KEPT: usize = 4096;
+
+    /// Keep a copy of `text` alive and return a pointer to it for an event
+    /// about to be pushed.
+    ///
+    /// SDL3's `SDL_PushEvent` does not copy a text event's string: it links
+    /// the pointer to the event only when it came from SDL's own temporary
+    /// allocator, which is not public. A pointer into a `CString` that dropped
+    /// at the end of `push_text` was therefore read, a key later, from freed
+    /// memory, and a typed character reached the guest as garbage. The copy is
+    /// in a bounded ring, so nothing grows without limit and nothing is ever
+    /// handed to `SDL_free`, which would be undefined for memory SDL did not
+    /// allocate.
+    fn retain_pushed_text(text: &CString) -> *const c_char {
+        use std::{collections::VecDeque, sync::Mutex};
+        static KEPT: Mutex<VecDeque<CString>> = Mutex::new(VecDeque::new());
+        let copy = text.clone();
+        // The heap block does not move when the `CString` does.
+        let ptr = copy.as_ptr();
+        let mut kept = KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if kept.len() >= PUSHED_TEXT_KEPT {
+            kept.pop_front();
+        }
+        kept.push_back(copy);
+        ptr
+    }
+
+    #[cfg(test)]
+    mod retained_text_tests {
+        use super::*;
+
+        #[test]
+        fn pushed_text_outlives_its_source_and_later_pushes() {
+            let first = {
+                let source = CString::new("testuser").unwrap();
+                retain_pushed_text(&source)
+            };
+            for i in 0..100 {
+                let other = CString::new(format!("x{i}")).unwrap();
+                retain_pushed_text(&other);
+            }
+            // SAFETY: the ring keeps the first string for 4096 pushes.
+            let read = unsafe { CStr::from_ptr(first) };
+            assert_eq!(read.to_str().unwrap(), "testuser");
+        }
+    }
+
     /// Queue committed text for `window`, when it has asked for text. SDL
-    /// copies the string.
+    /// does not copy the string; see `retain_pushed_text`.
     pub fn push_text(window: Window, text: &str) -> bool {
         let active = text_input_active(window);
         if !active {
@@ -2523,10 +2573,9 @@ pub mod video {
             reserved: 0,
             timestamp: 0,
             window: window_id(window),
-            text: text.as_ptr(),
+            text: retain_pushed_text(&text),
         };
-        // SAFETY: as `push_key`; `text` outlives the call, and SDL copies the
-        // string into its own storage as it queues the event.
+        // SAFETY: as `push_key`; `text` is retained well past the queue.
         let queued = unsafe { push_member(push, &e) };
         if crate::trace_host() {
             eprintln!(
@@ -2563,7 +2612,7 @@ pub mod video {
             reserved: 0,
             timestamp: 0,
             window: window_id(window),
-            text: text.as_ptr(),
+            text: retain_pushed_text(&text),
             start,
             length: 0,
         };
