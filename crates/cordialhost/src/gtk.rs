@@ -86,6 +86,7 @@ api! {
     gtk_im_context_filter_keypress: fn(Ptr, Ptr) -> c_int;
     gtk_im_context_get_preedit_string: fn(Ptr, *mut *mut c_char, Ptr, *mut c_int);
     gtk_window_is_active: fn(Ptr) -> c_int;
+    gtk_window_get_focus: fn(Ptr) -> Ptr;
     gtk_window_set_title: fn(Ptr, *const c_char);
     gtk_window_set_default_size: fn(Ptr, c_int, c_int);
     gtk_window_present: fn(Ptr);

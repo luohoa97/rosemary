@@ -38,4 +38,4 @@ mod window;
 #[cfg(target_os = "linux")]
 pub use wayland::Subsurface;
 #[cfg(target_os = "linux")]
-pub use window::HostWindow;
+pub use window::{HostWindow, KeyStats};

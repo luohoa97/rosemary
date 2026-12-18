@@ -2261,8 +2261,17 @@ fn sync_modifiers(engine: &Engine, receiver: Id, event: Id) {
     }
 }
 
+/// `ROSEMARY_TRACE_HOST`: the keyboard's trace follows a key into the page as
+/// well, where it would otherwise end at a silent return.
+fn appkit_host_trace() -> bool {
+    sdl3::trace_host()
+}
+
 fn key(receiver: Id, event: Id, pressed: bool) {
     let Some((engine, _)) = surface_of(receiver) else {
+        if engine::tracing() || appkit_host_trace() {
+            eprintln!("rosemary: webkit: key dropped: the view has no page surface or there is no engine");
+        }
         return;
     };
     sync_modifiers(engine, receiver, event);
@@ -2270,9 +2279,15 @@ fn key(receiver: Id, event: Id, pressed: bool) {
     let (code, repeat) = unsafe { (send!(event, "keyCode"; u16), send!(event, "isARepeat"; u8)) };
     // GTK repeats a held key itself, at the rate the compositor gives it.
     if repeat != 0 {
+        if engine::tracing() || appkit_host_trace() {
+            eprintln!("rosemary: webkit: key {code:#x} dropped: it is a repeat");
+        }
         return;
     }
     let Some(key) = keys::evdev(code) else {
+        if engine::tracing() || appkit_host_trace() {
+            eprintln!("rosemary: webkit: key {code:#x} dropped: no evdev code for it");
+        }
         return;
     };
     // Command-V: GTK is about to read the clipboard, which has to be the
@@ -2285,7 +2300,7 @@ fn key(receiver: Id, event: Id, pressed: bool) {
     {
         clipboard::offer(engine);
     }
-    if engine::tracing() {
+    if engine::tracing() || appkit_host_trace() {
         eprintln!(
             "rosemary: webkit: key {key} {}",
             if pressed { "down" } else { "up" }

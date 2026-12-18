@@ -489,6 +489,10 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             }
         }
         Event::WindowFocus { window, gained } => {
+            host_trace(format_args!(
+                "focus event window_id={window} gained={gained} object_found={}",
+                !object_for(window).is_null()
+            ));
             crate::decor::focus_changed(window, gained);
             // Control may be let go where this pump never hears of it.
             if !gained {
@@ -553,11 +557,17 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             repeat,
         } => {
             use crate::keymap::ChordStep;
+            host_trace(format_args!(
+                "key event window_id={id} scancode={scancode} key={key:#x} mod={modifiers:#x} \
+                 down={down} repeat={repeat} object_found={}",
+                !object_for(id).is_null()
+            ));
             let step = crate::keymap::edit_chord_step(scancode, modifiers, down);
             if step == ChordStep::Leave {
                 leave_edit_chord(modifiers);
             }
             if crate::decor::key(scancode, down) {
+                host_trace(format_args!("key withheld: a menu is open and took it"));
                 key_withheld(&event);
                 return;
             }
@@ -567,6 +577,9 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             );
             let window = window::key_target(object_for(id));
             if window.is_null() {
+                host_trace(format_args!(
+                    "key withheld: no window for window_id={id} (key_target is null)"
+                ));
                 key_withheld(&event);
                 return;
             }
@@ -599,10 +612,16 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
                     Some(scripted) => scripted,
                     None => sdl3::video::take_next_text().or_else(|| layout_text(window, &text)),
                 };
+                host_trace(format_args!("key text attached: {typed:?}"));
                 if let Some(typed) = typed {
                     nsevent::attach_text(event, &typed);
                 }
             }
+            host_trace(format_args!(
+                "key queued for window {window:p} text_input_active={} first_responder={:p}",
+                window::host_text_input_active(window),
+                responder_of(window)
+            ));
             queue_input(window, event);
             // A Control pressed or let go during the chord went out above as
             // Command, and the chord now covers the sides still held; the last
@@ -617,9 +636,14 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
         // layout- and IME-resolved commit, and must go to the focused
         // `NSTextInputClient`; `-characters` is not a substitute for it.
         Event::Text { window, text } => {
+            let id = window;
             let window = window::key_target(object_for(window));
             let responder = responder_of(window);
-            if crate::text::accepts_host_text(responder) {
+            let accepted = crate::text::accepts_host_text(responder);
+            host_trace(format_args!(
+                "text event window_id={id} {text:?} responder={responder:p} accepted={accepted}"
+            ));
+            if accepted {
                 crate::text::commit(responder, &text);
             }
         }
@@ -629,9 +653,15 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             start,
             length,
         } => {
+            let id = window;
             let window = window::key_target(object_for(window));
             let responder = responder_of(window);
-            if crate::text::accepts_host_text(responder) {
+            let accepted = crate::text::accepts_host_text(responder);
+            host_trace(format_args!(
+                "text editing event window_id={id} {text:?} responder={responder:p} \
+                 accepted={accepted}"
+            ));
+            if accepted {
                 crate::text::compose(responder, &text, start, length);
             }
         }
@@ -1578,6 +1608,18 @@ pub(crate) fn handing_out(event: Id) {
     let Some(fields) = nsevent::fields_of(event) else {
         return;
     };
+    if matches!(fields.kind, kind::KEY_DOWN | kind::KEY_UP) {
+        host_trace(format_args!(
+            "handing a key {} to the guest: key_code={} window={:p} responder={:p}",
+            if fields.kind == kind::KEY_DOWN { "down" } else { "up" },
+            fields.key_code,
+            fields.window,
+            match fields.window.is_null() {
+                true => std::ptr::null_mut(),
+                false => responder_of(fields.window),
+            }
+        ));
+    }
     if fields.kind == kind::KEY_DOWN && !fields.window.is_null() {
         crate::text::begin_key_interpretation(responder_of(fields.window));
     }
@@ -1852,6 +1894,15 @@ pub(crate) fn object_for(id: u32) -> Id {
 /// path, so a breakpoint cannot answer it either. This is the answer: the name,
 /// the window, its delegate, and whether that delegate implements the method.
 pub const TRACE_ENV: &str = "ROSEMARY_TRACE_EVENT";
+
+/// `ROSEMARY_TRACE_HOST`, for the keyboard half of it: what this crate did with
+/// each key and text event SDL gave it, which is where a key forwarded from the
+/// host window either becomes the guest's or quietly stops.
+fn host_trace(line: std::fmt::Arguments) {
+    if sdl3::trace_host() {
+        eprintln!("rosemary: host: appkit: {line}");
+    }
+}
 
 pub(crate) fn tracing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
