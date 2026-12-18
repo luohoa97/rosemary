@@ -3,15 +3,17 @@
 //!
 //! Adapted from Cordial's own host window (`cordial-shell/src/host_window.rs`,
 //! GPL-3.0-or-later, same author), reduced to what hosting a Rosemary window
-//! needs: no text overlay, no web view, no fullscreen handler. Fullscreen is
-//! the compositor's to give the toplevel, and nothing yet reveals the header
-//! bar again afterwards.
+//! needs: no text overlay and no web view. There can be several: the program
+//! may make more than one titled window, and each gets its own, so GTK is
+//! brought up by the first and the rest share it.
 //!
 //! GTK objects are not thread safe: build and use this on the thread that
 //! initialised GTK, which is the one SDL's video runs on.
 
+use std::cell::Cell;
 use std::ffi::{c_int, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::dl::Ptr;
@@ -36,9 +38,38 @@ const COMPACT_SHEET: &std::ffi::CStr = c".cordial-engine-host headerbar { min-he
 /// The class the compact sheet selects on.
 const HOST_CLASS: &std::ffi::CStr = c"cordial-engine-host";
 
-/// The user pressed the window's close button. A static because GTK's
-/// callback carries no data of ours; there is one host window per process.
-static CLOSE_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// The windows whose close button was pressed. A static because GTK's callback
+/// carries no data of ours; the callback is handed the window instead, which
+/// is what names the one that was pressed.
+static CLOSE_REQUESTS: CloseRequests = CloseRequests::new();
+
+/// Close requests by window, so that one window's is not taken for another's.
+struct CloseRequests(Mutex<Vec<usize>>);
+
+impl CloseRequests {
+    const fn new() -> Self {
+        Self(Mutex::new(Vec::new()))
+    }
+
+    fn request(&self, key: usize) {
+        let mut pending = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !pending.contains(&key) {
+            pending.push(key);
+        }
+    }
+
+    /// Whether `key` asked since the last call.
+    fn take(&self, key: usize) -> bool {
+        let mut pending = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let before = pending.len();
+        pending.retain(|pending| *pending != key);
+        pending.len() != before
+    }
+}
+
+/// Whether the compact sheet is on the display yet. It is a property of the
+/// display and not of a window, and a second copy would stack.
+static SHEET_ADDED: AtomicBool = AtomicBool::new(false);
 
 /// A rectangle in the window's surface coordinates, whole pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,18 +86,16 @@ pub struct HostWindow {
     toolbar: Ptr,
     canvas: Ptr,
     title_bar: TitleBar,
+    /// What the window was last seen to be, for [`Self::take_fullscreen_change`].
+    fullscreen: Cell<bool>,
 }
 
-impl HostWindow {
-    /// Bring GTK up on the Wayland display and present the window, with a
-    /// canvas of `width` by `height` once the header bar is allowed for.
-    ///
-    /// Must be the first GTK use in the process: it forces the Wayland
-    /// backend and a program name, both of which GTK reads once. The web view
-    /// engine initialises GTK itself later, on a private display; see the
-    /// notes in `rosemary`'s `host_embed` for what that needs.
-    pub fn new(width: i32, height: i32) -> Result<Self, String> {
-        let api = gtk::api()?;
+/// GTK's process-wide setup, once: the first window does it and the rest share
+/// the result. GTK warns when these run after `gtk_init`, and the program name
+/// and backend are read once whatever is asked later.
+fn init_gtk(api: &'static Api) -> Result<(), String> {
+    static INIT: OnceLock<Result<(), String>> = OnceLock::new();
+    INIT.get_or_init(|| {
         // GTK would otherwise call `setlocale(LC_ALL, "")`, which changes how
         // the host's C library formats numbers under the guest's feet.
         // SAFETY: safe to call before anything else in GTK.
@@ -96,9 +125,32 @@ impl HostWindow {
         // SAFETY: GTK is initialised; libadwaita's own init is idempotent
         // over it and loads its stylesheets.
         unsafe { (api.adw_init)() };
+        Ok(())
+    })
+    .clone()
+}
 
+impl HostWindow {
+    /// Bring GTK up on the Wayland display and present the window, with a
+    /// canvas of `width` by `height` once the header bar is allowed for, titled
+    /// as the launcher says ([`window_title`]).
+    ///
+    /// Must be the first GTK use in the process: it forces the Wayland
+    /// backend and a program name, both of which GTK reads once. The web view
+    /// engine initialises GTK itself later, on a private display; see the
+    /// notes in `rosemary`'s `host_embed` for what that needs.
+    pub fn new(width: i32, height: i32) -> Result<Self, String> {
+        Self::with_title(width, height, &window_title())
+    }
+
+    /// As [`Self::new`], for a window after the first, which names itself:
+    /// the program's other windows are not the game, and say what they are.
+    /// GTK is already up by then.
+    pub fn with_title(width: i32, height: i32, title: &str) -> Result<Self, String> {
+        let api = gtk::api()?;
+        init_gtk(api)?;
         let title_bar = TitleBar::from_env();
-        let title = gtk::c_string(&window_title());
+        let title = gtk::c_string(title);
         // SAFETY: GTK is initialised, every call below is on its main thread,
         // and each object is owned by the one that holds it (the window owns
         // the toolbar view, which owns the header bar and the canvas).
@@ -125,16 +177,18 @@ impl HostWindow {
             (api.adw_toolbar_view_set_content)(toolbar, canvas);
             (api.adw_window_set_content)(window, toolbar);
 
-            let sheet = (api.gtk_css_provider_new)();
-            let display = (api.gdk_display_get_default)();
-            if title_bar == TitleBar::Compact {
-                (api.gtk_css_provider_load_from_string)(sheet, COMPACT_SHEET.as_ptr());
+            if !SHEET_ADDED.swap(true, Ordering::AcqRel) {
+                let sheet = (api.gtk_css_provider_new)();
+                let display = (api.gdk_display_get_default)();
+                if title_bar == TitleBar::Compact {
+                    (api.gtk_css_provider_load_from_string)(sheet, COMPACT_SHEET.as_ptr());
+                }
+                (api.gtk_style_context_add_provider_for_display)(
+                    display,
+                    sheet,
+                    gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+                );
             }
-            (api.gtk_style_context_add_provider_for_display)(
-                display,
-                sheet,
-                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-            );
             gtk::connect(api, window, c"close-request", close_request);
             (api.gtk_window_present)(window);
             (window, toolbar, canvas)
@@ -145,6 +199,7 @@ impl HostWindow {
             toolbar,
             canvas,
             title_bar,
+            fullscreen: Cell::new(false),
         };
         host.wait_until_mapped(Duration::from_secs(5))?;
         Ok(host)
@@ -232,7 +287,41 @@ impl HostWindow {
     /// Whether the close button was pressed since the last call. The window
     /// stays open: whether the game closes is the game's to say.
     pub fn take_close_request(&self) -> bool {
-        CLOSE_REQUESTED.swap(false, Ordering::AcqRel)
+        CLOSE_REQUESTS.take(self.window as usize)
+    }
+
+    /// Ask the compositor to make the window full screen, or take it back.
+    /// The window is full screen when [`Self::take_fullscreen_change`] says
+    /// so, which is when the compositor has acted and not before.
+    pub fn set_fullscreen(&self, on: bool) {
+        // SAFETY: a live window.
+        unsafe {
+            match on {
+                true => (self.api.gtk_window_fullscreen)(self.window),
+                false => (self.api.gtk_window_unfullscreen)(self.window),
+            }
+        }
+    }
+
+    /// Whether the window is full screen now, if that is not what it was when
+    /// last asked. The header bar follows it, so a window that leaves full
+    /// screen gets its titlebar back. Full screen is also the compositor's to
+    /// give or take, and this is how the host learns of one nobody here asked
+    /// for.
+    pub fn take_fullscreen_change(&self) -> Option<bool> {
+        // SAFETY: a live window.
+        let now = unsafe { (self.api.gtk_window_is_fullscreen)(self.window) } != 0;
+        let change = fullscreen_change(self.fullscreen.replace(now), now);
+        if let Some(on) = change {
+            self.set_fullscreen_chrome(on);
+        }
+        change
+    }
+
+    /// Whether the window is full screen, as last seen by
+    /// [`Self::take_fullscreen_change`].
+    pub fn is_fullscreen(&self) -> bool {
+        self.fullscreen.get()
     }
 
     /// The window's `GtkWidget`, which a dialog is presented over. Valid for as
@@ -265,14 +354,46 @@ impl HostWindow {
 
 impl Drop for HostWindow {
     fn drop(&mut self) {
+        // A close pressed in the same turn the window goes would otherwise
+        // wait for an address a later window may be given.
+        CLOSE_REQUESTS.take(self.window as usize);
         // SAFETY: the window this made; destroying it frees its children.
         unsafe { (self.api.gtk_window_destroy)(self.window) };
     }
 }
 
+/// What a change of full-screen state is, given what was seen last: `None`
+/// when there is none, so a poll every turn reports each change once.
+fn fullscreen_change(before: bool, now: bool) -> Option<bool> {
+    (before != now).then_some(now)
+}
+
 /// `GtkWindow::close-request`. TRUE stops the default handler, which would
 /// destroy the window under a game that has not agreed to close.
-unsafe extern "C" fn close_request(_window: Ptr, _data: Ptr) -> c_int {
-    CLOSE_REQUESTED.store(true, Ordering::Release);
+unsafe extern "C" fn close_request(window: Ptr, _data: Ptr) -> c_int {
+    CLOSE_REQUESTS.request(window as usize);
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_close_request_is_taken_by_the_window_that_was_pressed() {
+        let requests = CloseRequests::new();
+        requests.request(1);
+        requests.request(1);
+        assert!(!requests.take(2));
+        assert!(requests.take(1));
+        assert!(!requests.take(1), "taken once, however often it was asked");
+    }
+
+    #[test]
+    fn full_screen_is_reported_when_it_changes_and_not_while_it_holds() {
+        assert_eq!(fullscreen_change(false, true), Some(true));
+        assert_eq!(fullscreen_change(true, true), None);
+        assert_eq!(fullscreen_change(true, false), Some(false));
+        assert_eq!(fullscreen_change(false, false), None);
+    }
 }
