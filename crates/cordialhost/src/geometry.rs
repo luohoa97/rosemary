@@ -116,6 +116,15 @@ impl Sizing {
 /// corners where the compositor was told to skip them.
 pub const WINDOW_CORNER_RADIUS: i32 = 12;
 
+/// How tall the strip that keeps the host surface visible is: nothing while the
+/// header bar shows, one pixel when it does not. A subsurface as large as its
+/// parent leaves the compositor nothing of the parent to see, and a surface
+/// nobody can see gets no frame callbacks. Adapted from Cordial's
+/// `visibility_anchor_height` (GPL-3.0-or-later).
+pub const fn visibility_anchor_height(top_bars_revealed: bool) -> i32 {
+    if top_bars_revealed { 0 } else { 1 }
+}
+
 /// The rectangle an opaque region covers: the window, and not its surface,
 /// which carries the client-side shadow. Declaring a shadow opaque leaves a
 /// stale halo behind a dragged window and squares its corners. `None` for a
@@ -365,6 +374,12 @@ mod tests {
         assert!(corner_safe_rects(r(0, 0, 24, 400), 12).is_empty());
         assert!(corner_safe_rects(r(0, 0, 400, 24), 12).is_empty());
         assert_eq!(corner_safe_rects(r(0, 0, 400, 400), 0), vec![r(0, 0, 400, 400)]);
+    }
+
+    #[test]
+    fn the_anchor_is_one_pixel_exactly_when_the_header_bar_is_hidden() {
+        assert_eq!(visibility_anchor_height(true), 0);
+        assert_eq!(visibility_anchor_height(false), 1);
     }
 
     #[test]

@@ -86,6 +86,11 @@ api! {
     gtk_widget_queue_draw: fn(Ptr);
     gtk_widget_compute_bounds: fn(Ptr, Ptr, *mut GrapheneRect) -> c_int;
     gtk_widget_get_width: fn(Ptr) -> c_int;
+    gtk_widget_set_size_request: fn(Ptr, c_int, c_int);
+    gtk_widget_set_can_target: fn(Ptr, c_int);
+    gtk_widget_set_visible: fn(Ptr, c_int);
+    gtk_box_new: fn(c_int, c_int) -> Ptr;
+    adw_toolbar_view_add_bottom_bar: fn(Ptr, Ptr);
     gtk_widget_get_height: fn(Ptr) -> c_int;
     gdk_surface_get_width: fn(Ptr) -> c_int;
     gdk_surface_get_height: fn(Ptr) -> c_int;
