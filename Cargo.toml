@@ -38,6 +38,7 @@ avfoundation = { path = "crates/avfoundation" }
 security = { path = "crates/security" }
 gamecontroller = { path = "crates/gamecontroller" }
 webkit = { path = "crates/webkit" }
+cordialhost = { path = "crates/cordialhost" }
 coreanalytics = { path = "crates/coreanalytics" }
 coremidi = { path = "crates/coremidi" }
 forcefeedback = { path = "crates/forcefeedback" }

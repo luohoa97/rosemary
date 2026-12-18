@@ -15,6 +15,8 @@ use microlift::core::lift_to_function;
 use mimalloc::MiMalloc;
 
 mod desktop_cli;
+#[cfg(target_os = "linux")]
+mod host_embed;
 mod prefix_cli;
 mod server_cli;
 
@@ -470,6 +472,9 @@ fn launch(path: OsString, options: &RunOptions, args: Vec<OsString>) -> ExitCode
     // Before anything can ask which prefix this is, including the paths
     // published below.
     prefix_cli::settle_prefix();
+    // Before appkit reads its decoration settings and before video starts.
+    #[cfg(target_os = "linux")]
+    host_embed::configure();
     #[cfg(target_os = "macos")]
     imply_builtin_runtime();
     // The guest's *arguments* are bytes; its own path is not. Refused by

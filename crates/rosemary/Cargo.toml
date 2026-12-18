@@ -49,6 +49,9 @@ iced-x86 = "1"
 microlift = { git = "https://github.com/microlift/microlift", features = ["disasm", "runtime"], rev = "489d36967c4ef81fb5012895ecd7b16612cda514" }
 # `override` feature disabled on macOS for now because it has a bug where it improperly sets `_malloc_fork` info,
 # causing child processes to get their memory allocator corrupted.
+[target.'cfg(target_os = "linux")'.dependencies]
+cordialhost.workspace = true
+
 [target.'cfg(target_os = "macos")'.dependencies]
 mimalloc = "0.1.52"
 
