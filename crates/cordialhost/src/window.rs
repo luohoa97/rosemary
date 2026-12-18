@@ -397,7 +397,14 @@ impl HostWindow {
                 (api.gdk_surface_get_width)(surface),
                 (api.gdk_surface_get_height)(surface),
             );
-            let input = self.region(&geometry::input_rects(size, canvas, dialog_up));
+            let rects = geometry::input_rects(size, canvas, dialog_up);
+            trace!(
+                "regions: surface {}x{} canvas {canvas:?} dialog_up={dialog_up} \
+                 input rects {rects:?}",
+                size.0,
+                size.1
+            );
+            let input = self.region(&rects);
             (api.gdk_surface_set_input_region)(surface, input);
             (api.cairo_region_destroy)(input);
 
@@ -412,6 +419,7 @@ impl HostWindow {
             let rects = geometry::opaque_bounds(window, (dx, dy))
                 .map(|bounds| geometry::corner_safe_rects(bounds, geometry::WINDOW_CORNER_RADIUS))
                 .unwrap_or_default();
+            trace!("regions: opaque rects {rects:?} (canvas hole {canvas:?})");
             if rects.is_empty() {
                 (api.gdk_surface_set_opaque_region)(surface, std::ptr::null_mut());
             } else {

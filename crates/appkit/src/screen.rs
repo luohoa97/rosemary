@@ -1959,6 +1959,12 @@ pub(crate) fn forget_recentring() {
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn CGAssociateMouseAndMouseCursorPosition(connected: u32) -> i32 {
     let was = ASSOCIATED.swap(connected != 0, std::sync::atomic::Ordering::AcqRel);
+    if was != (connected != 0) {
+        sdl3::host_trace(format_args!(
+            "CGAssociateMouseAndMouseCursorPosition connected={}",
+            connected != 0
+        ));
+    }
     // The cursor stops where it is, which is what the guest is told from here.
     if connected == 0 && was {
         crate::event::settle_pointer();
