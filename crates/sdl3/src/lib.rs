@@ -699,9 +699,28 @@ pub fn error() -> String {
 /// the events queued into SDL on its behalf. One name for every crate that
 /// reports on the keyboard's path, so a single variable follows a key from
 /// GTK to the guest.
+///
+/// Read once and then switchable with [`set_trace_host`], so the development
+/// control surface can turn it on in a running game rather than on the next
+/// launch, which has lost whatever state the trace was wanted for.
 pub fn trace_host() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("ROSEMARY_TRACE_HOST").is_some())
+    use std::sync::atomic::Ordering;
+    match TRACE_HOST.load(Ordering::Relaxed) {
+        0 => {
+            let on = std::env::var_os("ROSEMARY_TRACE_HOST").is_some();
+            let _ = TRACE_HOST.compare_exchange(0, 1 + on as u8, Ordering::Relaxed, Ordering::Relaxed);
+            TRACE_HOST.load(Ordering::Relaxed) == 2
+        }
+        state => state == 2,
+    }
+}
+
+/// 0: not read yet; 1: off; 2: on.
+static TRACE_HOST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Turn [`trace_host`] on or off from here on.
+pub fn set_trace_host(on: bool) {
+    TRACE_HOST.store(1 + on as u8, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Say one line of the host trace, when it is on. For what the program asks
@@ -2730,6 +2749,57 @@ pub mod video {
         unsafe { push_member(push, &e) }
     }
 
+    /// Queue a press or release of `button` at `at` for `window`, as SDL's
+    /// mouse would. For the development control surface, which drives the
+    /// game through SDL's own queue rather than through the compositor.
+    pub fn push_mouse_button(window: Window, button: u8, down: bool, clicks: u8, at: (f32, f32)) -> bool {
+        let Some(push) = api().and_then(|api| api.SDL_PushEvent) else {
+            return false;
+        };
+        let e = MouseButtonEvent {
+            kind: match down {
+                true => event_type::MOUSE_BUTTON_DOWN,
+                false => event_type::MOUSE_BUTTON_UP,
+            },
+            reserved: 0,
+            timestamp: 0,
+            window: window_id(window),
+            which: 0,
+            button,
+            down,
+            clicks,
+            padding: 0,
+            x: at.0,
+            y: at.1,
+        };
+        // SAFETY: as `push_mouse_motion`.
+        unsafe { push_member(push, &e) }
+    }
+
+    /// Queue a wheel turn of `(x, y)` for `window`, with the pointer at `at`.
+    /// A fraction of a notch is what a touchpad sends, and is what appkit
+    /// gives scroll phases to; whole notches are a stepped wheel.
+    pub fn push_mouse_wheel(window: Window, delta: (f32, f32), at: (f32, f32)) -> bool {
+        let Some(push) = api().and_then(|api| api.SDL_PushEvent) else {
+            return false;
+        };
+        let e = MouseWheelEvent {
+            kind: event_type::MOUSE_WHEEL,
+            reserved: 0,
+            timestamp: 0,
+            window: window_id(window),
+            which: 0,
+            x: delta.0,
+            y: delta.1,
+            direction: 0,
+            mouse_x: at.0,
+            mouse_y: at.1,
+        };
+        // SAFETY: as `push_mouse_motion`. The structure is SDL's head without
+        // the integer fields 3.2.12 added, which stay zero in the union.
+        unsafe { push_member(push, &e) }
+    }
+
     /// Queue `member`, which is one of SDL's event structures.
     ///
     /// # Safety
@@ -4711,6 +4781,8 @@ pub mod video {
     /// SDL measures both in window coordinates, not drawable pixels. `cursor`
     /// is the horizontal offset from the area's left edge.
     pub fn set_text_input_area(window: Window, area: Rect, cursor: i32) -> bool {
+        *LAST_TEXT_INPUT_AREA.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((window_id(window), area, cursor));
         if let Some(done) = crate::desktop::set_text_input_area(window, area, cursor) {
             return done;
         }
@@ -4719,6 +4791,18 @@ pub mod video {
         };
         // SAFETY: a window this crate created and a live rectangle for the call.
         unsafe { f(window, &area, cursor) }
+    }
+
+    /// The last editor area the program gave the input method: the window's
+    /// id, the area in window coordinates and the caret's offset in it.
+    static LAST_TEXT_INPUT_AREA: std::sync::Mutex<Option<(u32, Rect, i32)>> =
+        std::sync::Mutex::new(None);
+
+    /// What [`set_text_input_area`] was last told, for the development control
+    /// surface's `textbox`: the one readback of a focused field there is
+    /// without reading the program's own state.
+    pub fn last_text_input_area() -> Option<(u32, Rect, i32)> {
+        *LAST_TEXT_INPUT_AREA.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The calling thread's GL context is kept; see [`keep_gl_context`].

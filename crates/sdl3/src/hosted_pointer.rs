@@ -398,6 +398,14 @@ pub fn deliver(dx: f32, dy: f32) {
     crate::video::push_mouse_motion(window as Window, at, (dx, dy), buttons);
 }
 
+/// The window the host is capturing the pointer for, by SDL id, and the game's
+/// cursor point in it: what [`deliver`] would aim deltas at. For the
+/// development control surface, which feeds a drag through the same door
+/// when there is a capture and as absolute motion when there is not.
+pub fn captured() -> Option<(u32, (f32, f32))> {
+    machine(|m| m.captured()).map(|(_, id, at)| (id, at))
+}
+
 /// Give every lock back, for a process about to end. The compositor would on
 /// disconnect; this says so in the trace and puts the cursor back first.
 pub fn release_all(reason: &'static str) {
