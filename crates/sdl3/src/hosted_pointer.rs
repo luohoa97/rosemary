@@ -341,6 +341,12 @@ pub(crate) fn absorbs_warp(window: Window, at: (f32, f32)) -> bool {
     capture_for(window).is_some() && machine(|m| m.warp(window as usize, at))
 }
 
+/// A global warp while the host holds or is taking a lock: SDL's own would
+/// add a second constraint on the locked surface.
+pub(crate) fn absorbs_global_warp() -> bool {
+    CAPTURE.get().is_some() && machine(|m| m.captured().is_some())
+}
+
 /// Whether pins are the host's: a hosted window's lock holds the cursor
 /// where it was, and SDL's own pointer is not the one to warp.
 pub(crate) fn hosts(window: Window) -> bool {
