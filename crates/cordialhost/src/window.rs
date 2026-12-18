@@ -34,8 +34,7 @@ const HEADER_HEIGHT_HINT: c_int = 47;
 /// whether every stage of a key's way through the host is said. A key that
 /// types nothing has half a dozen places to die, none of which reports.
 fn trace_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("ROSEMARY_TRACE_HOST").is_some())
+    crate::trace::on()
 }
 
 macro_rules! trace {

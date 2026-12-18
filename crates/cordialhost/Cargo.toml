@@ -7,6 +7,9 @@ license.workspace = true
 
 [dependencies]
 libc.workspace = true
+# The development control surface's screenshots. Already in the tree for
+# `prefix`, and pure Rust.
+flate2 = "1"
 
 [lints]
 workspace = true
