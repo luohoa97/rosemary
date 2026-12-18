@@ -2,7 +2,7 @@ use foundation::geometry::NSPoint;
 use objc::object::Id;
 use sdl3::keycodes::{keymod, scancode};
 
-use crate::inertia::{self, Inertia, Step};
+use crate::scrollphase::{self, Phases};
 use crate::nsevent::{self, Fields, kind, phase};
 use crate::window;
 
@@ -844,26 +844,26 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
                 return;
             }
             if !precise {
-                // A stepped wheel is its own whole gesture: it stops any
-                // coast and has none of its own.
+                // A stepped wheel has no phases of its own, and closes a
+                // touchpad gesture that was still open.
                 end_scroll();
-                scroll(id, x, y, false, inverted, 0, 0, None);
+                scroll(id, x, y, false, inverted, 0, None);
                 return;
             }
             let (dx, dy) = (
-                x as f64 * inertia::POINTS_PER_UNIT,
-                y as f64 * inertia::POINTS_PER_UNIT,
+                x as f64 * scrollphase::POINTS_PER_UNIT,
+                y as f64 * scrollphase::POINTS_PER_UNIT,
             );
             let input = {
-                let mut state = INERTIA.lock().unwrap_or_else(|e| e.into_inner());
+                let mut state = SCROLL.lock().unwrap_or_else(|e| e.into_inner());
                 state.window = id;
                 state.inverted = inverted;
-                state.machine.input(scroll_clock(), dx, dy)
+                state.phases.input(scroll_clock())
             };
-            if let Some(step) = input.ended {
-                deliver_step(id, inverted, step);
+            if input.ended {
+                scroll_ended(id, inverted);
             }
-            scroll(id, x, y, true, inverted, input.phase, 0, Some((dx, dy)));
+            scroll(id, x, y, true, inverted, input.phase, Some((dx, dy)));
         }
         Event::Pinch {
             window: id,
@@ -1197,22 +1197,22 @@ pub(crate) fn base_height(window: Id) -> f64 {
     height + window::content_inset(window)
 }
 
-/// The scroll gesture and its synthesised coast. See [`inertia`].
+/// The touchpad gesture in flight. See [`scrollphase`].
 struct ScrollState {
-    machine: Inertia,
-    /// The window and direction of the gesture in flight, which the coast
-    /// is delivered to after the wheel has gone quiet.
+    phases: Phases,
+    /// The window and direction of the gesture, which its closing event goes
+    /// to once the wheel has gone quiet.
     window: u32,
     inverted: bool,
 }
 
-static INERTIA: std::sync::Mutex<ScrollState> = std::sync::Mutex::new(ScrollState {
-    machine: Inertia::new(),
+static SCROLL: std::sync::Mutex<ScrollState> = std::sync::Mutex::new(ScrollState {
+    phases: Phases::new(),
     window: 0,
     inverted: false,
 });
 
-/// Seconds on a clock only the scroll machine reads.
+/// Seconds on a clock only the scroll phases read.
 fn scroll_clock() -> f64 {
     use std::sync::OnceLock;
     use std::time::Instant;
@@ -1230,7 +1230,6 @@ fn scroll(
     precise: bool,
     inverted: bool,
     phase: u64,
-    momentum_phase: u64,
     points: Option<(f64, f64)>,
 ) {
     let at = *POINTER.lock().unwrap_or_else(|e| e.into_inner());
@@ -1246,72 +1245,40 @@ fn scroll(
         precise,
         inverted,
         phase,
-        momentum_phase,
         window,
         ..Fields::default()
     });
 }
 
-/// Turn a machine step into the event it stands for.
-fn deliver_step(id: u32, inverted: bool, step: Step) {
-    let lines = 1.0 / inertia::POINTS_PER_UNIT;
-    match step {
-        Step::GestureEnded => scroll(
-            id,
-            0.0,
-            0.0,
-            true,
-            inverted,
-            phase::ENDED,
-            0,
-            Some((0.0, 0.0)),
-        ),
-        Step::MomentumEnded => scroll(
-            id,
-            0.0,
-            0.0,
-            true,
-            inverted,
-            0,
-            phase::ENDED,
-            Some((0.0, 0.0)),
-        ),
-        Step::Momentum { phase, dx, dy } => scroll(
-            id,
-            (dx * lines) as f32,
-            (dy * lines) as f32,
-            true,
-            inverted,
-            0,
-            phase,
-            Some((dx, dy)),
-        ),
-    }
+/// The zero-delta event that closes a touchpad gesture.
+fn scroll_ended(id: u32, inverted: bool) {
+    scroll(id, 0.0, 0.0, true, inverted, phase::ENDED, Some((0.0, 0.0)));
 }
 
-/// Stop whatever scroll is running, delivering the phase that closes it.
+/// Close the gesture if one is open.
 fn end_scroll() {
-    let (step, id, inverted) = {
-        let mut state = INERTIA.lock().unwrap_or_else(|e| e.into_inner());
-        (state.machine.cancel(), state.window, state.inverted)
+    let (open, id, inverted) = {
+        let mut state = SCROLL.lock().unwrap_or_else(|e| e.into_inner());
+        (state.phases.cancel(), state.window, state.inverted)
     };
-    if let Some(step) = step {
-        deliver_step(id, inverted, step);
+    if open {
+        scroll_ended(id, inverted);
     }
 }
 
-/// Advance the gesture gap and the coast; called every pump turn.
+/// Close the gesture once the wheel has been quiet for a gap; called every
+/// pump turn.
 fn service_scroll() {
-    let (step, id, inverted) = {
-        let mut state = INERTIA.lock().unwrap_or_else(|e| e.into_inner());
+    let (ended, id, inverted) = {
+        let mut state = SCROLL.lock().unwrap_or_else(|e| e.into_inner());
         (
-            state.machine.tick(scroll_clock()),
+            state.phases.tick(scroll_clock()),
             state.window,
             state.inverted,
         )
     };
-    if let Some(step) = step {
-        deliver_step(id, inverted, step);
+    if ended {
+        scroll_ended(id, inverted);
     }
 }
 

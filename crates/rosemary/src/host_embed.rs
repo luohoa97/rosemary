@@ -124,7 +124,22 @@ pub fn configure() {
     }
 }
 
+/// Whether `program` is a helper app nested inside another app bundle, as
+/// `RobloxPlayer.app/Contents/MacOS/RobloxMenuBar.app/...` is. Such a helper
+/// inherits `ROSEMARY_HOST` from the player that started it, and its own
+/// titled window then got a host window of its own: the blank second Cordial
+/// window beside the game. Only the program the user launched is hosted.
+fn is_nested_app(program: &str) -> bool {
+    program.matches(".app/").count() >= 2
+}
+
 fn enable() {
+    if let Some(program) = std::env::args().skip_while(|arg| arg != "run").nth(1) {
+        if is_nested_app(&program) {
+            trace!("not hosting helper app {program}");
+            return;
+        }
+    }
     if std::env::var_os(sdl3::desktop::ENV).is_some() {
         eprintln!(
             "rosemary: host: {ENV} has no effect on the virtual desktop ({}); ignored",
@@ -733,4 +748,19 @@ fn pump() {
         }
         publish_parent(&hosts);
     });
+}
+
+#[cfg(test)]
+mod helper_tests {
+    use super::is_nested_app;
+
+    #[test]
+    fn a_helper_app_inside_the_player_is_not_hosted() {
+        let player = "/Volumes/Host/x/RobloxPlayer.app";
+        assert!(!is_nested_app(player));
+        assert!(!is_nested_app(&format!("{player}/Contents/MacOS/RobloxPlayer")));
+        assert!(is_nested_app(&format!(
+            "{player}/Contents/MacOS/RobloxMenuBar.app/Contents/MacOS/RobloxMenuBar"
+        )));
+    }
 }
