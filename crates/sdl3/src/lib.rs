@@ -1896,7 +1896,94 @@ pub mod video {
             return 0;
         };
         // SAFETY: a window this crate created.
-        unsafe { f(window) }
+        let flags = unsafe { f(window) };
+        with_hosted_fullscreen(flags, HOSTED_FULLSCREEN.contains(window))
+    }
+
+    /// Windows whose full screen is somebody else's: a window a host
+    /// embedded in a toplevel of its own has no shell surface of SDL's to
+    /// make full screen, so SDL never says it is.
+    static HOSTED_FULLSCREEN: HostedFullscreen = HostedFullscreen::new();
+
+    struct HostedFullscreen(std::sync::Mutex<Vec<usize>>);
+
+    impl HostedFullscreen {
+        const fn new() -> Self {
+            Self(std::sync::Mutex::new(Vec::new()))
+        }
+
+        fn contains(&self, window: Window) -> bool {
+            let windows = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            windows.contains(&(window as usize))
+        }
+
+        /// Whether the state changed.
+        fn set(&self, window: Window, on: bool) -> bool {
+            let mut windows = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let at = windows.iter().position(|w| *w == window as usize);
+            match (at, on) {
+                (None, true) => {
+                    windows.push(window as usize);
+                    true
+                }
+                (Some(at), false) => {
+                    windows.swap_remove(at);
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
+
+    /// `flags` with `FULLSCREEN` as the host says, which SDL's own answer is
+    /// not for a window the host embeds.
+    fn with_hosted_fullscreen(flags: u64, hosted: bool) -> u64 {
+        match hosted {
+            true => flags | flags::FULLSCREEN,
+            false => flags,
+        }
+    }
+
+    #[cfg(test)]
+    mod hosted_fullscreen_tests {
+        use super::*;
+
+        #[test]
+        fn a_hosted_window_reports_full_screen_whatever_sdl_says() {
+            assert_eq!(with_hosted_fullscreen(0, true), flags::FULLSCREEN);
+            assert_eq!(with_hosted_fullscreen(flags::HIDDEN, false), flags::HIDDEN);
+            assert_eq!(
+                with_hosted_fullscreen(flags::HIDDEN, true),
+                flags::HIDDEN | flags::FULLSCREEN
+            );
+        }
+
+        #[test]
+        fn the_table_says_whether_a_request_changed_anything() {
+            let table = HostedFullscreen::new();
+            let window = 0x1000 as Window;
+            assert!(!table.set(window, false), "leaving what was never entered");
+            assert!(table.set(window, true));
+            assert!(!table.set(window, true), "entering twice is one event");
+            assert!(table.contains(window));
+            assert!(table.set(window, false));
+            assert!(!table.contains(window));
+        }
+    }
+
+    /// Say that a window an embedding host owns is full screen, or no longer
+    /// is, and tell the program as SDL would: [`window_flags`] answers it and
+    /// a state event follows. Nothing happens when it already is.
+    pub fn set_hosted_fullscreen(window: Window, on: bool) {
+        if !HOSTED_FULLSCREEN.set(window, on) {
+            return;
+        }
+        let kind = match on {
+            true => event_type::WINDOW_ENTER_FULLSCREEN,
+            false => event_type::WINDOW_LEAVE_FULLSCREEN,
+        };
+        push_window_event(kind, window);
+        resample_presentation_window(window);
     }
 
     /// `SDL_GLAttr`, in declaration order - the enum has no assigned values, so
@@ -4214,6 +4301,7 @@ pub mod video {
         let pending = vulkan::forget_window_family(window, &family);
         for member in family {
             forget_cached_window_refresh_rate(member);
+            HOSTED_FULLSCREEN.set(member, false);
             crate::desktop::destroyed(member);
         }
         vulkan::service_surface_requests();
