@@ -320,6 +320,94 @@ pub(crate) fn overlaid_titlebar_height(config: Config, titled: bool, fullscreen:
     }
 }
 
+/// `ROSEMARY_GUEST_TITLEBAR_HEIGHT`, `ROSEMARY_GUEST_TITLEBAR_BUTTONS` and
+/// `ROSEMARY_GUEST_TITLEBAR` (both): what a hosted window tells the guest about
+/// its titlebar. Hosted windows answer zero and nil by default, where plain
+/// mode answers the theme's height and real buttons, and a guest that
+/// finds none may draw a strip of its own. These are experiments for telling
+/// which answer it reads; none of them paints or reserves a row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GuestTitlebar {
+    pub height: bool,
+    pub buttons: bool,
+    /// `ROSEMARY_GUEST_NOT_TITLED`, which only the style mask read back follows.
+    pub not_titled: bool,
+}
+
+impl GuestTitlebar {
+    /// The variants the three switches select, by whether each is set to `1`.
+    /// `both` is the two titlebar answers only; not-titled is its own switch.
+    pub(crate) fn from_flags(height: bool, buttons: bool, both: bool, not_titled: bool) -> Self {
+        Self {
+            height: height || both,
+            buttons: buttons || both,
+            not_titled,
+        }
+    }
+
+    /// The style mask the guest reads back: without the Titled bit when that
+    /// variant is on. Only the answer changes; the real mask stays the window's.
+    pub(crate) fn style_mask(self, mask: usize) -> usize {
+        match self.not_titled {
+            true => mask & !crate::window::style::TITLED,
+            false => mask,
+        }
+    }
+
+    /// What is on for a window of this configuration: nothing outside a host.
+    pub(crate) fn when(self, hosted: bool) -> Self {
+        match hosted {
+            true => self,
+            false => Self::default(),
+        }
+    }
+}
+
+/// The variants set in the environment, read once and named once under
+/// `ROSEMARY_TRACE_HOST`.
+pub(crate) fn guest_titlebar() -> GuestTitlebar {
+    static VARIANT: OnceLock<GuestTitlebar> = OnceLock::new();
+    *VARIANT.get_or_init(|| {
+        let set = |name| std::env::var(name).as_deref() == Ok("1");
+        let variant = GuestTitlebar::from_flags(
+            set("ROSEMARY_GUEST_TITLEBAR_HEIGHT"),
+            set("ROSEMARY_GUEST_TITLEBAR_BUTTONS"),
+            set("ROSEMARY_GUEST_TITLEBAR"),
+            set("ROSEMARY_GUEST_NOT_TITLED"),
+        )
+        .when(hosted());
+        if sdl3::trace_host() {
+            if variant.height {
+                eprintln!("rosemary: host: guest titlebar height answered as plain mode does");
+            }
+            if variant.not_titled {
+                eprintln!("rosemary: host: guest style mask read back without Titled");
+            }
+            if variant.buttons {
+                eprintln!("rosemary: host: guest titlebar buttons answered as plain mode does");
+            }
+        }
+        variant
+    })
+}
+
+/// The titlebar height a window reports to the guest: [`overlaid_titlebar_height`]
+/// outside a host, and under one the theme's height only when the variant
+/// asks for it. Nothing here reserves a row or is painted.
+pub(crate) fn guest_titlebar_height(config: Config, titled: bool, fullscreen: bool) -> f64 {
+    guest_height(config, guest_titlebar(), titled, fullscreen)
+}
+
+fn guest_height(config: Config, variant: GuestTitlebar, titled: bool, fullscreen: bool) -> f64 {
+    match config.decorations == Decorations::Embedded
+        && variant.height
+        && !variant.not_titled
+        && titled && !fullscreen {
+        true => f64::from(theme().titlebar_height),
+        false => overlaid_titlebar_height(config, titled, fullscreen),
+    }
+}
+
 /// The rows of a window's chrome drawn above its content: the titlebar's
 /// and the strip's heights.
 fn rows(config: Config, facts: &Facts) -> (f32, f32) {
@@ -753,10 +841,33 @@ fn buttons_layout(bar: &Bar, top: f32, height: f32, width: f32, theme: &Theme) -
 pub(crate) fn standard_buttons(window: Id) -> Option<BarLayout> {
     let facts = crate::window::facts(window)?;
     let (titlebar, _) = models(config(), &facts, window);
+    let titlebar = match titlebar {
+        Some(bar) => bar,
+        // Hosted: the buttons the guest is told of, which are not drawn.
+        None if guest_titlebar().buttons && facts.titled && !facts.fullscreen => {
+            guest_buttons_bar(&facts)?
+        }
+        None => return None,
+    };
     let (width, _) = sdl3::video::window_size(facts.sdl as sdl3::Window)?;
     let theme = theme();
-    let layout = buttons_layout(&titlebar?, 0.0, theme.titlebar_height, width as f32, theme);
+    let layout = buttons_layout(&titlebar, 0.0, theme.titlebar_height, width as f32, theme);
     (!layout.parts.is_empty()).then_some(layout)
+}
+
+/// The buttons bar a hosted window describes to the guest: the overlaid one of
+/// plain mode, for layout only.
+fn guest_buttons_bar(facts: &Facts) -> Option<Bar> {
+    (facts.closable || facts.miniaturizable || facts.resizable).then(|| Bar {
+        show_title: false,
+        lights: Some(Lights {
+            closable: facts.closable,
+            minimizable: facts.miniaturizable,
+            zoomable: facts.resizable,
+        }),
+        active: facts.key,
+        ..Bar::default()
+    })
 }
 
 /// The close button where a window shows it unmoved, in points from the
@@ -2490,6 +2601,60 @@ mod tests {
         };
         assert_eq!(rows(Config::EMBEDDED, &facts), (0.0, 0.0));
         assert!(rows(Config::parse(None, None), &facts).0 > 0.0);
+    }
+
+    #[test]
+    fn guest_titlebar_variants_answer_only_when_hosted_and_never_reserve_or_paint() {
+        let embedded = Config::EMBEDDED;
+        let client = Config::parse(None, None);
+        let titlebar = f64::from(theme().titlebar_height);
+        let variants = [
+            (GuestTitlebar::from_flags(false, false, false, false), false, false),
+            (GuestTitlebar::from_flags(true, false, false, false), true, false),
+            (GuestTitlebar::from_flags(false, true, false, false), false, true),
+            (GuestTitlebar::from_flags(false, false, true, false), true, true),
+        ];
+        for (variant, height, buttons) in variants {
+            assert_eq!((variant.height, variant.buttons), (height, buttons));
+            let want = if height { titlebar } else { 0.0 };
+            assert_eq!(guest_height(embedded, variant, true, false), want);
+            assert_eq!(guest_height(embedded, variant, true, true), 0.0, "full screen");
+            assert_eq!(guest_height(embedded, variant, false, false), 0.0, "untitled");
+            // Never in a window of this runtime's own: plain mode is unchanged.
+            assert_eq!(guest_height(client, variant, true, false), titlebar);
+            assert_eq!(variant.when(false), GuestTitlebar::default());
+            assert_eq!(variant.when(true), variant);
+            // Whatever is answered, nothing is reserved or drawn.
+            assert_eq!(overlaid_titlebar_height(embedded, true, false), 0.0);
+            assert_eq!(inset_for(embedded, true, false, false, true), 0.0);
+            assert_eq!(chrome_height(embedded, false, false, true), 0.0);
+            let facts = Facts {
+                titled: true,
+                closable: true,
+                full_size: true,
+                shown: true,
+                ..Facts::default()
+            };
+            assert_eq!(rows(embedded, &facts), (0.0, 0.0));
+            assert!(!overlays_buttons(embedded, &facts));
+        }
+        let mask = crate::window::style::TITLED | crate::window::style::RESIZABLE;
+        let off = GuestTitlebar::from_flags(false, false, false, false);
+        let on = GuestTitlebar::from_flags(false, false, false, true);
+        assert_eq!(off.style_mask(mask), mask, "default unchanged");
+        assert_eq!(on.style_mask(mask), crate::window::style::RESIZABLE);
+        assert!(!on.height && !on.buttons);
+        let both = GuestTitlebar::from_flags(false, false, true, false);
+        assert!(!both.not_titled, "the pair leaves the third alone");
+        let clash = GuestTitlebar::from_flags(true, false, false, true);
+        assert_eq!(guest_height(Config::EMBEDDED, clash, true, false), 0.0);
+        assert!(guest_buttons_bar(&Facts {
+            titled: true,
+            closable: true,
+            ..Facts::default()
+        })
+        .is_some());
+        assert!(guest_buttons_bar(&Facts::default()).is_none());
     }
 
     #[test]
