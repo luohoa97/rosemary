@@ -955,11 +955,13 @@ unsafe extern "C" fn theme_frame_titlebar_height(receiver: Id, _sel: Sel) -> CGF
         return 0.0;
     }
     let window = window_of(window);
-    crate::decor::guest_titlebar_height(
+    let height = crate::decor::guest_titlebar_height(
         crate::decor::config(),
         window.style_mask & style::TITLED != 0,
         is_fullscreen(window.sdl),
-    )
+    );
+    crate::guesttrace::read(receiver, "_titlebarHeight", format_args!("{height}"));
+    height
 }
 
 /// `-[NSThemeFrame _tileTitlebarAndRedisplay:]`. The chrome is redrawn
@@ -1029,6 +1031,7 @@ fn layout_titlebar(object: Id, size: NSSize) {
 
 /// `-addTitlebarAccessoryViewController:`.
 unsafe extern "C" fn add_titlebar_accessory(receiver: Id, sel: Sel, controller: Id) {
+    crate::guesttrace::call(receiver, "addTitlebarAccessoryViewController:", format_args!("{controller:p}"));
     let count = accessories_of(receiver).len();
     unsafe { insert_titlebar_accessory(receiver, sel, controller, count) };
 }
@@ -2270,7 +2273,16 @@ unsafe extern "C" fn content_layout_rect(receiver: Id, _sel: Sel) -> NSRect {
         ),
         false => content_inset(receiver),
     };
-    content_for_frame(whole, covered)
+    let layout = content_for_frame(whole, covered);
+    crate::guesttrace::read(
+        receiver,
+        "contentLayoutRect",
+        format_args!(
+            "({},{} {}x{})",
+            layout.origin.x, layout.origin.y, layout.size.width, layout.size.height
+        ),
+    );
+    layout
 }
 
 /// `-setMouseConfinementRect:` (10.13): keep the pointer inside `rect`, in window
@@ -2369,6 +2381,14 @@ unsafe extern "C" fn set_frame(receiver: Id, _sel: Sel, rect: NSRect) {
 }
 
 unsafe extern "C" fn set_frame_display(receiver: Id, sel: Sel, rect: NSRect, _display: u8) {
+    crate::guesttrace::call(
+        receiver,
+        "setFrame:display:",
+        format_args!(
+            "({},{} {}x{})",
+            rect.origin.x, rect.origin.y, rect.size.width, rect.size.height
+        ),
+    );
     // SAFETY: `-setFrame:` is `void (id, SEL, NSRect)`.
     unsafe { set_frame(receiver, sel, rect) };
 }
@@ -2466,6 +2486,7 @@ unsafe extern "C" fn content_view(receiver: Id, _sel: Sel) -> Id {
 /// draws into a fraction of the window and reports a backing store that does not
 /// match it.
 unsafe extern "C" fn set_content_view(receiver: Id, _sel: Sel, view: Id) {
+    crate::guesttrace::call(receiver, "setContentView:", format_args!("{view:p}"));
     if tracing() {
         // SAFETY: null or an object this runtime allocated.
         let class = unsafe { objc::object::class_of(view) }.map_or(c"nil".into(), |class| {
@@ -2560,6 +2581,11 @@ unsafe extern "C" fn set_delegate(receiver: Id, _sel: Sel, value: Id) {
 }
 
 unsafe extern "C" fn set_title(receiver: Id, _sel: Sel, title: Id) {
+    if sdl3::trace_host() && !title.is_null() {
+        // SAFETY: an `NSString`.
+        let text = String::from_utf8_lossy(&unsafe { foundation::string::bytes(title) }).into_owned();
+        crate::guesttrace::call(receiver, "setTitle:", format_args!("{text:?}"));
+    }
     let sdl = window_of(receiver).sdl;
     if sdl.is_null() || title.is_null() {
         return;
@@ -2715,6 +2741,7 @@ unsafe extern "C" fn make_key_and_order_front(receiver: Id, _sel: Sel, _sender: 
 
 /// `-orderFront:`: AppKit does not change the key window for this.
 unsafe extern "C" fn order_front_selector(receiver: Id, _sel: Sel, _sender: Id) {
+    crate::guesttrace::call(receiver, "orderFront:", format_args!(""));
     let window = window_of(receiver);
     // FIXME (ACCURACY): a toplevel's first ordering takes key, because the
     // compositor focuses a toplevel it has just mapped.
@@ -2934,6 +2961,7 @@ unsafe extern "C" fn set_is_visible(receiver: Id, _sel: Sel, visible: u8) {
 }
 
 unsafe extern "C" fn order_out(receiver: Id, _sel: Sel, _sender: Id) {
+    crate::guesttrace::call(receiver, "orderOut:", format_args!(""));
     trace!("{receiver:p} ordered out");
     let sdl = window_of(receiver).sdl;
     let is_popup = !sdl.is_null() && presentation_of_sdl(sdl) != Presentation::Toplevel;
@@ -3375,6 +3403,7 @@ unsafe extern "C" fn animator(receiver: Id, _sel: Sel) -> Id {
 }
 
 unsafe extern "C" fn set_background_color(receiver: Id, _sel: Sel, color: Id) {
+    crate::guesttrace::call(receiver, "setBackgroundColor:", format_args!("{color:p}"));
     let window = window_of(receiver);
     objc::arc::release(window.background);
     window.background = objc::arc::retain(color);
@@ -3463,13 +3492,16 @@ unsafe extern "C" fn style_mask(receiver: Id, _sel: Sel) -> usize {
         true => window.style_mask | style::FULL_SCREEN,
         false => window.style_mask,
     };
-    crate::decor::guest_titlebar().style_mask(mask)
+    let answered = crate::decor::guest_titlebar().style_mask(mask);
+    crate::guesttrace::read(receiver, "styleMask", format_args!("{answered:#x}"));
+    answered
 }
 
 unsafe extern "C" fn set_style_mask(receiver: Id, _sel: Sel, mask: usize) {
     let window = window_of(receiver);
     // A program that edits the mask it read back hands the full-screen bit
     // along with it; that bit is the window's state, not a style to keep.
+    crate::guesttrace::call(receiver, "setStyleMask:", format_args!("{mask:#x}"));
     let mask = mask & !style::FULL_SCREEN;
     if window.style_mask != mask {
         trace!("{receiver:p} style {:#x} -> {mask:#x}", window.style_mask);
@@ -3867,6 +3899,7 @@ fn in_fullscreen_transition(receiver: Id) -> bool {
 /// `-toggleFullScreen:` requests an SDL transition. Keep the window alive
 /// across its synchronous AppKit will-notification and handle host rejection.
 unsafe extern "C" fn toggle_full_screen(receiver: Id, _sel: Sel, _sender: Id) {
+    crate::guesttrace::call(receiver, "toggleFullScreen:", format_args!(""));
     if window_of(receiver).sdl.is_null() || in_fullscreen_transition(receiver) {
         return;
     }
@@ -4144,6 +4177,16 @@ mod window_button {
 /// window buttons drawn are the chrome's, so hiding or retargeting these
 /// changes nothing.
 unsafe extern "C" fn standard_window_button(receiver: Id, _sel: Sel, which: usize) -> Id {
+    let button = standard_window_button_inner(receiver, which);
+    crate::guesttrace::read(
+        receiver,
+        "standardWindowButton:",
+        format_args!("{which} -> {button:p}"),
+    );
+    button
+}
+
+fn standard_window_button_inner(receiver: Id, which: usize) -> Id {
     let part = match which {
         window_button::CLOSE => chrome::titlebar::Part::Close,
         window_button::MINIATURIZE => chrome::titlebar::Part::Minimize,
@@ -4310,11 +4353,30 @@ fn parent_of(child: Id) -> Id {
 
 unsafe extern "C" fn ignored_flag(_receiver: Id, _sel: Sel, _flag: u8) {}
 
+/// `-setToolbar:`, `-setHasShadow:` and `-setMovableByWindowBackground:`
+/// are ignored, but said under `ROSEMARY_TRACE_HOST`.
+unsafe extern "C" fn ignored_toolbar(receiver: Id, _sel: Sel, toolbar: Id) {
+    crate::guesttrace::call(receiver, "setToolbar:", format_args!("{toolbar:p}"));
+}
+
+unsafe extern "C" fn ignored_shadow(receiver: Id, _sel: Sel, flag: u8) {
+    crate::guesttrace::call(receiver, "setHasShadow:", format_args!("{}", flag != 0));
+}
+
+unsafe extern "C" fn ignored_movable_by_background(receiver: Id, _sel: Sel, flag: u8) {
+    crate::guesttrace::call(
+        receiver,
+        "setMovableByWindowBackground:",
+        format_args!("{}", flag != 0),
+    );
+}
+
 unsafe extern "C" fn ignored_object(_receiver: Id, _sel: Sel, _object: Id) {}
 
 /// `-setOpaque:`. Takes effect the next time the window is ordered front,
 /// since the host decides a window's transparency when it makes it.
 unsafe extern "C" fn set_opaque(receiver: Id, _sel: Sel, flag: u8) {
+    crate::guesttrace::call(receiver, "setOpaque:", format_args!("{}", flag != 0));
     trace!("{receiver:p} opaque {}", flag != 0);
     window_of(receiver).transparent = usize::from(flag == 0);
 }
@@ -4351,19 +4413,25 @@ fn ask_appearance(receiver: Id) {
 }
 
 unsafe extern "C" fn set_titlebar_transparent(receiver: Id, _sel: Sel, flag: u8) {
+    crate::guesttrace::call(receiver, "setTitlebarAppearsTransparent:", format_args!("{}", flag != 0));
     window_of(receiver).titlebar_transparent = usize::from(flag != 0);
 }
 
 unsafe extern "C" fn titlebar_transparent(receiver: Id, _sel: Sel) -> u8 {
-    u8::from(window_of(receiver).titlebar_transparent != 0)
+    let answered = u8::from(window_of(receiver).titlebar_transparent != 0);
+    crate::guesttrace::read(receiver, "titlebarAppearsTransparent", format_args!("{answered}"));
+    answered
 }
 
 unsafe extern "C" fn set_title_visibility(receiver: Id, _sel: Sel, visibility: isize) {
+    crate::guesttrace::call(receiver, "setTitleVisibility:", format_args!("{visibility}"));
     window_of(receiver).title_visibility = visibility;
 }
 
 unsafe extern "C" fn title_visibility(receiver: Id, _sel: Sel) -> isize {
-    window_of(receiver).title_visibility
+    let answered = window_of(receiver).title_visibility;
+    crate::guesttrace::read(receiver, "titleVisibility", format_args!("{answered}"));
+    answered
 }
 
 unsafe extern "C" fn ignored(_receiver: Id, _sel: Sel) {}
@@ -4667,7 +4735,7 @@ pub(crate) fn install() {
         "isExcludedFromWindowsMenu" => is_excluded_from_windows_menu, c"c16@0:8";
         "orderBack:" => ignored_object, c"v24@0:8@16";
         "occlusionState" => visible_occlusion, c"Q16@0:8";
-        "setToolbar:" => ignored_object, c"v24@0:8@16";
+        "setToolbar:" => ignored_toolbar, c"v24@0:8@16";
         "contentBorderThicknessForEdge:" => zero_border, c"d24@0:8Q16";
         "setDefaultButtonCell:" => ignored_object, c"v24@0:8@16";
         "setRestorable:" => ignored_flag, c"v20@0:8c16";
@@ -4698,7 +4766,7 @@ pub(crate) fn install() {
         "setTitlebarSeparatorStyle:" => crate::props::set_integer, c"v24@0:8q16";
         "setTabbingMode:" => ignored_integer, c"v24@0:8q16";
         "setAnimationBehavior:" => ignored_integer, c"v24@0:8q16";
-        "setHasShadow:" => ignored_flag, c"v20@0:8c16";
+        "setHasShadow:" => ignored_shadow, c"v20@0:8c16";
         "setOneShot:" => ignored_flag, c"v20@0:8c16";
         // Drag-and-drop from the host is not delivered; accepting the registration
         // keeps SDL's window setup from failing on it.
@@ -4723,7 +4791,7 @@ pub(crate) fn install() {
         "depthLimit" => zero_depth, c"i16@0:8";
         "setDepthLimit:" => ignored_depth, c"v20@0:8i16";
         "setDynamicDepthLimit:" => ignored_flag, c"v20@0:8c16";
-        "setMovableByWindowBackground:" => ignored_flag, c"v20@0:8c16";
+        "setMovableByWindowBackground:" => ignored_movable_by_background, c"v20@0:8c16";
         "setAlphaValue:" => set_alpha_value, c"v24@0:8d16";
         "animator" => animator, c"@16@0:8";
         "alphaValue" => alpha_value, c"d16@0:8";

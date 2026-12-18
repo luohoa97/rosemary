@@ -2897,7 +2897,8 @@ unsafe extern "C" fn set_frame_origin(receiver: Id, _sel: Sel, origin: NSPoint) 
 
 /// `-safeAreaInsets`: none, because no window here extends its content view
 /// under the title bar.
-unsafe extern "C" fn safe_area_insets(_receiver: Id, _sel: Sel) -> crate::controls::NSEdgeInsets {
+unsafe extern "C" fn safe_area_insets(receiver: Id, _sel: Sel) -> crate::controls::NSEdgeInsets {
+    crate::guesttrace::read(receiver, "safeAreaInsets", format_args!("zero"));
     crate::controls::NSEdgeInsets::default()
 }
 

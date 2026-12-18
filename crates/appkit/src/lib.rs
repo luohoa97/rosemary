@@ -45,6 +45,7 @@ pub mod dialog;
 mod displaylink;
 pub mod dock;
 mod hosttrace;
+mod guesttrace;
 pub mod embed;
 pub mod event;
 mod focus_ring;
