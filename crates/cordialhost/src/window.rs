@@ -247,7 +247,13 @@ impl HostWindow {
             } else {
                 0
             };
-            (api.gtk_window_set_default_size)(window, width, height + chrome);
+            // Clamped to the smallest monitor, as Cordial's Android window is:
+            // the compositor picks the output after the window exists.
+            let (width, height) = match smallest_monitor(api) {
+                Some(monitor) => cordial_window_policy::fit_within((width, height + chrome), monitor),
+                None => (width, height + chrome),
+            };
+            (api.gtk_window_set_default_size)(window, width, height);
 
             let toolbar = (api.adw_toolbar_view_new)();
             (api.adw_toolbar_view_add_top_bar)(toolbar, (api.adw_header_bar_new)());
@@ -940,5 +946,30 @@ mod tests {
         assert_eq!(fullscreen_change(true, true), None);
         assert_eq!(fullscreen_change(true, false), Some(false));
         assert_eq!(fullscreen_change(false, false), None);
+    }
+}
+
+/// The smallest attached monitor, in logical pixels, if GDK lists any.
+fn smallest_monitor(api: &Api) -> Option<(i32, i32)> {
+    // SAFETY: GTK is initialised and this runs on its main thread; each item
+    // from the list model is owned by the caller and released here.
+    unsafe {
+        let display = (api.gdk_display_get_default)();
+        if display.is_null() {
+            return None;
+        }
+        let list = (api.gdk_display_get_monitors)(display);
+        let mut sizes = Vec::new();
+        for i in 0..(api.g_list_model_get_n_items)(list) {
+            let monitor = (api.g_list_model_get_item)(list, i);
+            if monitor.is_null() {
+                continue;
+            }
+            let mut rect = gtk::CairoRectInt::default();
+            (api.gdk_monitor_get_geometry)(monitor, &mut rect);
+            (api.g_object_unref)(monitor);
+            sizes.push((rect.width, rect.height));
+        }
+        cordial_window_policy::smallest_monitor(&sizes)
     }
 }
