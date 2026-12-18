@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 mod cocoa;
 pub mod compositor;
 pub mod desktop;
+pub mod hosted_pointer;
 #[cfg(any(test, feature = "test-support"))]
 pub mod isolated;
 pub mod keycodes;
@@ -2367,9 +2368,20 @@ pub mod video {
             if !polled {
                 return None;
             }
+            let event = translate(&raw);
+            {
+                let word = |at: usize| {
+                    u32::from_ne_bytes(raw.bytes[at..at + 4].try_into().expect("four bytes"))
+                };
+                crate::hosted_pointer::observe(
+                    word(0),
+                    word(std::mem::offset_of!(WindowEvent, window)),
+                    &event,
+                );
+            }
             // An event about the desktop's host window is read back above as
             // the events it made for the windows on it.
-            if let Some(event) = crate::desktop::route(translate(&raw)) {
+            if let Some(event) = crate::desktop::route(event) {
                 return Some(event);
             }
         }
@@ -2691,6 +2703,31 @@ pub mod video {
             );
         }
         queued
+    }
+
+    /// Queue a relative-mode motion for `window`: the deltas a host captured,
+    /// at the cursor point `at`, with `buttons` SDL's held-button mask. Pushed
+    /// events do not move SDL's own idea of the pointer, which is what lets
+    /// absolute motion carry on from the real pointer after a release.
+    pub fn push_mouse_motion(window: Window, at: (f32, f32), delta: (f32, f32), buttons: u32) -> bool {
+        let Some(push) = api().and_then(|api| api.SDL_PushEvent) else {
+            return false;
+        };
+        let e = MouseMotionEvent {
+            kind: event_type::MOUSE_MOTION,
+            reserved: 0,
+            timestamp: 0,
+            window: window_id(window),
+            which: 0,
+            state: buttons,
+            x: at.0,
+            y: at.1,
+            xrel: delta.0,
+            yrel: delta.1,
+        };
+        // SAFETY: a plain-data structure no larger than the union, which SDL
+        // copies; SDL stamps the time.
+        unsafe { push_member(push, &e) }
     }
 
     /// Queue `member`, which is one of SDL's event structures.
@@ -6736,6 +6773,9 @@ pub mod video {
         if let Some(done) = crate::desktop::set_relative_mouse_mode(window, enabled) {
             return done;
         }
+        if let Some(done) = crate::hosted_pointer::set_relative_mouse_mode(window, enabled) {
+            return done;
+        }
         let Some(f) = api().and_then(|a| a.SDL_SetWindowRelativeMouseMode) else {
             return false;
         };
@@ -6798,11 +6838,35 @@ pub mod video {
         if let Some(on) = crate::desktop::relative_mouse_mode(window) {
             return on;
         }
+        if let Some(on) = crate::hosted_pointer::relative_mouse_mode(window) {
+            return on;
+        }
         let Some(f) = api().and_then(|a| a.SDL_GetWindowRelativeMouseMode) else {
             return false;
         };
         // SAFETY: a window from SDL.
         unsafe { f(window) }
+    }
+
+    /// Turn SDL's own relative mode off on a window whose capture is the
+    /// host's, should anything have turned it on before the host was asked.
+    pub(crate) fn sdl_relative_mouse_mode_off(window: Window) {
+        let Some(api) = api() else {
+            return;
+        };
+        let (Some(get), Some(set)) = (
+            api.SDL_GetWindowRelativeMouseMode,
+            api.SDL_SetWindowRelativeMouseMode,
+        ) else {
+            return;
+        };
+        // SAFETY: a window from SDL.
+        unsafe {
+            if get(window) {
+                let _commits = crate::compositor::guard();
+                set(window, false);
+            }
+        }
     }
 }
 
