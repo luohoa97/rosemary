@@ -228,6 +228,14 @@ pub fn hosted_overscan(sdl: usize) -> f64 {
         .map_or(0.0, |(_, points)| *points)
 }
 
+/// How far up behind the host's header bar a hosted window reaches, before the
+/// guest has asked for anything: the row [`overscan_for`] hides. The embedding
+/// process needs it before there is a window, to move an overlay the Vulkan
+/// layers draw at the surface's top-left corner back into the visible part.
+pub fn hosted_overscan_height() -> f64 {
+    f64::from(theme().titlebar_height)
+}
+
 /// Set by [`embed`].
 static EMBEDDED: AtomicBool = AtomicBool::new(false);
 

@@ -160,6 +160,7 @@ fn enable() {
     }
     HOSTING.store(true, std::sync::atomic::Ordering::Relaxed);
     appkit::decor::embed();
+    keep_mangohud_below_header();
     sdl3::video::set_external_wayland_display(open_host);
     appkit::embed::install(appkit::embed::Embedder {
         adopt,
@@ -175,6 +176,35 @@ fn enable() {
         parent: web_view_parent,
         dialogs_open,
     });
+}
+
+/// The game's surface reaches up behind the header bar (`layout_for`), so a
+/// Vulkan overlay drawn at the swapchain's top-left corner has its first rows
+/// under the header and is cut off there. MangoHud takes its position from the
+/// swapchain and cannot know about the host's chrome, so it is told to start
+/// that many pixels down. Left alone when `offset_y` is already set, so a
+/// config of the user's own wins, and when the overscan is off, since then the
+/// swapchain starts at the header's lower edge. The value is the theme's
+/// titlebar height, which is what the guest's hidden row measures (see
+/// `appkit::decor::overscan_for`); it is read before the Vulkan instance
+/// exists, which is when the layer reads `MANGOHUD_CONFIG`.
+fn keep_mangohud_below_header() {
+    if std::env::var_os("MANGOHUD").is_none() || !overscan_enabled() {
+        return;
+    }
+    let config = std::env::var("MANGOHUD_CONFIG").unwrap_or_default();
+    if config.split([',', ':']).any(|option| option.trim_start().starts_with("offset_y")) {
+        return;
+    }
+    let offset = appkit::decor::hosted_overscan_height().round() as i32;
+    let joined = match config.is_empty() {
+        true => format!("offset_y={offset}"),
+        false => format!("{config},offset_y={offset}"),
+    };
+    trace!("mangohud: MANGOHUD_CONFIG={joined}");
+    // SAFETY: `enable` runs from the start of `main`, before the engine's
+    // threads exist, like the other environment writes made there.
+    unsafe { std::env::set_var("MANGOHUD_CONFIG", joined) };
 }
 
 /// Whether this process hosts its windows, for the control surface.
