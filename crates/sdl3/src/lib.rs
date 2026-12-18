@@ -4022,6 +4022,19 @@ pub mod video {
 
     fn register_live_window(window: Window, parent: Option<Window>) {
         let id = window_id(window);
+        if trace_host() {
+            let surface = match wayland_surface(window) {
+                Some(_) => "wayland",
+                None => "no wayland surface",
+            };
+            host_trace(format_args!(
+                "window created: id {id} title {:?} size {:?} flags {:#x} {surface} parent {:?}",
+                window_title(window),
+                window_size(window),
+                window_flags(window),
+                parent
+            ));
+        }
         if id != 0 {
             LIVE_WINDOWS.lock().expect("live SDL windows").insert(
                 window as usize,
@@ -4283,6 +4296,13 @@ pub mod video {
             return None;
         }
         let window = create_native_window_with_options(options)?;
+        host_trace(format_args!(
+            "window role: {}",
+            match options.wayland_surface_role_custom {
+                true => "role-less wl_surface (caller makes it a subsurface)",
+                false => "toplevel",
+            }
+        ));
         register_live_window(window, None);
         Some(window)
     }

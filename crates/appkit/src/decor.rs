@@ -947,6 +947,9 @@ fn paint_buttons(bar: &Bar, bounds: Rect, scale: f32, generation: u64, theme: &T
 /// composed.
 pub(crate) fn pump() {
     let config = config();
+    if hosted() {
+        crate::hosttrace::tick();
+    }
     wayland_pointer_events();
     if follow_system_theme() {
         repaint_menus();
