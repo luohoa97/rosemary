@@ -66,8 +66,14 @@ enum State {
     /// Not tried: no host window has been published.
     Untried,
     Ready(PointerCapture),
-    /// Said once; SDL keeps the pointer.
-    Unavailable,
+    /// A retry is due; the flag is whether the failure was already said.
+    Retry(bool),
+    /// SDL keeps the pointer for now. GDK has no wl_pointer until the seat
+    /// reports a pointer, which on a headless or hot-plugged setup is after
+    /// the first window, so the capture is tried again every so many pumps.
+    /// The count is pumps since the last try, and the second field is
+    /// whether the reason was already said.
+    Unavailable(u32, bool),
 }
 
 struct Bridge {
@@ -144,19 +150,33 @@ fn unlock(window: sdl3::Window, at: (f32, f32), reason: &'static str) {
 pub fn pump(display: Option<*mut c_void>, targets: Vec<Target>) {
     let _commits = sdl3::compositor::guard();
     let gone = bridge(|b| {
-        if matches!(b.state, State::Untried)
+        if let State::Unavailable(since, said) = &mut b.state {
+            *since += 1;
+            if *since >= 60 {
+                b.state = State::Retry(*said);
+            }
+        }
+        if matches!(b.state, State::Untried | State::Retry(_))
             && !targets.is_empty()
             && let Some(display) = display
         {
             // SAFETY: GDK's display, on GTK's thread, which is this one.
+            let said = matches!(b.state, State::Retry(true));
             b.state = match unsafe { PointerCapture::new(display) } {
-                Ok(capture) => State::Ready(capture),
+                Ok(capture) => {
+                    if said {
+                        eprintln!("rosemary: host: pointer: capture through GDK's pointer ready");
+                    }
+                    State::Ready(capture)
+                }
                 Err(why) => {
-                    eprintln!(
-                        "rosemary: host: pointer: no capture through GDK's pointer ({why}); \
-                         SDL's own relative mode is used, which mutter may not honour"
-                    );
-                    State::Unavailable
+                    if !said {
+                        eprintln!(
+                            "rosemary: host: pointer: no capture through GDK's pointer \
+                             ({why}); SDL's own relative mode is used until GDK has one"
+                        );
+                    }
+                    State::Unavailable(0, true)
                 }
             };
         }
