@@ -68,6 +68,7 @@ mod html;
 mod icc;
 pub mod icon;
 pub mod image;
+mod inertia;
 mod input_context;
 pub mod keymap;
 mod label;

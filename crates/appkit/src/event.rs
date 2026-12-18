@@ -2,7 +2,8 @@ use foundation::geometry::NSPoint;
 use objc::object::Id;
 use sdl3::keycodes::{keymod, scancode};
 
-use crate::nsevent::{self, Fields, kind};
+use crate::inertia::{self, Inertia, Step};
+use crate::nsevent::{self, Fields, kind, phase};
 use crate::window;
 
 /// Drain SDL's queue once, delivering what this tree can deliver.
@@ -28,6 +29,7 @@ pub fn pump(app: Id) {
             deliver(event);
         }
         sdl3::pointer::service();
+        service_scroll();
     }
     service_presentation();
     // General pump hooks may run guest code and are not modal-safe.
@@ -329,6 +331,14 @@ pub(crate) fn deliver(event: sdl3::video::Event) {
 /// back, and the loop would never wait for input again.
 pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
     use sdl3::video::Event;
+    // A click or a key stops a coast, as touching the pad does on a Mac; the
+    // ending goes out ahead of the event that caused it.
+    if matches!(
+        event,
+        Event::MouseButton { .. } | Event::Key { .. } | Event::Text { .. }
+    ) {
+        end_scroll();
+    }
     if crate::dialog::deliver(&event) {
         key_withheld(&event);
         return;
@@ -824,22 +834,38 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
         }
         // A wheel event carries no position, so it goes to the view the pointer
         // was last over - which is where the wheel turned.
-        Event::MouseWheel { window: id, x, y } => {
+        Event::MouseWheel {
+            window: id,
+            x,
+            y,
+            precise,
+            inverted,
+        } => {
             let at = *POINTER.lock().unwrap_or_else(|e| e.into_inner());
             if !mouse_inside_logical_window(id, at.0, at.1) {
                 return;
             }
-            send(id, Some(at), |window, location| Fields {
-                kind: kind::SCROLL_WHEEL,
-                modifiers: current_modifiers(),
-                location,
-                delta: NSPoint {
-                    x: x as f64,
-                    y: y as f64,
-                },
-                window,
-                ..Fields::default()
-            });
+            if !precise {
+                // A stepped wheel is its own whole gesture: it stops any
+                // coast and has none of its own.
+                end_scroll();
+                scroll(id, x, y, false, inverted, 0, 0, None);
+                return;
+            }
+            let (dx, dy) = (
+                x as f64 * inertia::POINTS_PER_UNIT,
+                y as f64 * inertia::POINTS_PER_UNIT,
+            );
+            let input = {
+                let mut state = INERTIA.lock().unwrap_or_else(|e| e.into_inner());
+                state.window = id;
+                state.inverted = inverted;
+                state.machine.input(scroll_clock(), dx, dy)
+            };
+            if let Some(step) = input.ended {
+                deliver_step(id, inverted, step);
+            }
+            scroll(id, x, y, true, inverted, input.phase, 0, Some((dx, dy)));
         }
         Event::Pinch {
             window: id,
@@ -1171,6 +1197,124 @@ pub(crate) fn base_height(window: Id) -> f64 {
         },
     };
     height + window::content_inset(window)
+}
+
+/// The scroll gesture and its synthesised coast. See [`inertia`].
+struct ScrollState {
+    machine: Inertia,
+    /// The window and direction of the gesture in flight, which the coast
+    /// is delivered to after the wheel has gone quiet.
+    window: u32,
+    inverted: bool,
+}
+
+static INERTIA: std::sync::Mutex<ScrollState> = std::sync::Mutex::new(ScrollState {
+    machine: Inertia::new(),
+    window: 0,
+    inverted: false,
+});
+
+/// Seconds on a clock only the scroll machine reads.
+fn scroll_clock() -> f64 {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs_f64()
+}
+
+/// Deliver one scroll event. `points` is the precise delta, `None` for a
+/// stepped wheel whose only delta is `lines`.
+#[allow(clippy::too_many_arguments)]
+fn scroll(
+    id: u32,
+    x: f32,
+    y: f32,
+    precise: bool,
+    inverted: bool,
+    phase: u64,
+    momentum_phase: u64,
+    points: Option<(f64, f64)>,
+) {
+    let at = *POINTER.lock().unwrap_or_else(|e| e.into_inner());
+    send(id, Some(at), |window, location| Fields {
+        kind: kind::SCROLL_WHEEL,
+        modifiers: current_modifiers(),
+        location,
+        delta: NSPoint {
+            x: x as f64,
+            y: y as f64,
+        },
+        scrolling: points.map_or_else(NSPoint::default, |(x, y)| NSPoint { x, y }),
+        precise,
+        inverted,
+        phase,
+        momentum_phase,
+        window,
+        ..Fields::default()
+    });
+}
+
+/// Turn a machine step into the event it stands for.
+fn deliver_step(id: u32, inverted: bool, step: Step) {
+    let lines = 1.0 / inertia::POINTS_PER_UNIT;
+    match step {
+        Step::GestureEnded => scroll(
+            id,
+            0.0,
+            0.0,
+            true,
+            inverted,
+            phase::ENDED,
+            0,
+            Some((0.0, 0.0)),
+        ),
+        Step::MomentumEnded => scroll(
+            id,
+            0.0,
+            0.0,
+            true,
+            inverted,
+            0,
+            phase::ENDED,
+            Some((0.0, 0.0)),
+        ),
+        Step::Momentum { phase, dx, dy } => scroll(
+            id,
+            (dx * lines) as f32,
+            (dy * lines) as f32,
+            true,
+            inverted,
+            0,
+            phase,
+            Some((dx, dy)),
+        ),
+    }
+}
+
+/// Stop whatever scroll is running, delivering the phase that closes it.
+fn end_scroll() {
+    let (step, id, inverted) = {
+        let mut state = INERTIA.lock().unwrap_or_else(|e| e.into_inner());
+        (state.machine.cancel(), state.window, state.inverted)
+    };
+    if let Some(step) = step {
+        deliver_step(id, inverted, step);
+    }
+}
+
+/// Advance the gesture gap and the coast; called every pump turn.
+fn service_scroll() {
+    let (step, id, inverted) = {
+        let mut state = INERTIA.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            state.machine.tick(scroll_clock()),
+            state.window,
+            state.inverted,
+        )
+    };
+    if let Some(step) = step {
+        deliver_step(id, inverted, step);
+    }
 }
 
 /// Queue one mouse event for its window, which `-[NSApplication sendEvent:]`
@@ -1611,7 +1755,11 @@ pub(crate) fn handing_out(event: Id) {
     if matches!(fields.kind, kind::KEY_DOWN | kind::KEY_UP) {
         host_trace(format_args!(
             "handing a key {} to the guest: key_code={} window={:p} responder={:p}",
-            if fields.kind == kind::KEY_DOWN { "down" } else { "up" },
+            if fields.kind == kind::KEY_DOWN {
+                "down"
+            } else {
+                "up"
+            },
             fields.key_code,
             fields.window,
             match fields.window.is_null() {

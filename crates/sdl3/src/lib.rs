@@ -2209,6 +2209,7 @@ pub mod video {
         // `SDL_MouseWheelEvent` grew `integer_x`/`integer_y` in 3.2.12, which is
         // why this one is shorter than SDL's: the head is what is read.
         assert!(std::mem::offset_of!(MouseWheelEvent, y) == 0x1c);
+        assert!(std::mem::offset_of!(MouseWheelEvent, direction) == 0x20);
         assert!(std::mem::offset_of!(PinchFingerEvent, scale) == 0x10);
         assert!(std::mem::offset_of!(PinchFingerEvent, window) == 0x14);
         assert!(size_of::<PinchFingerEvent>() == 0x18);
@@ -2314,6 +2315,12 @@ pub mod video {
             window: u32,
             x: f32,
             y: f32,
+            /// A touchpad or other continuous source: SDL reports a fraction
+            /// of a notch, which a stepped wheel never does.
+            precise: bool,
+            /// `SDL_MOUSEWHEEL_FLIPPED`: the user's natural-scrolling setting
+            /// has already negated `x` and `y`.
+            inverted: bool,
         },
         Pinch {
             window: u32,
@@ -2324,6 +2331,20 @@ pub mod video {
         /// One SDL delivers that nothing here acts on, kept so a caller can see
         /// that the queue moved.
         Other(u32),
+    }
+
+    /// `SDL_MOUSEWHEEL_FLIPPED`.
+    const MOUSEWHEEL_FLIPPED: u32 = 1;
+
+    /// Whether a wheel event came from a continuous source. A notched wheel
+    /// reports whole notches; a touchpad reports fractions of one. SDL 3.2.12
+    /// added `integer_x`/`integer_y` for the same question, but they read as
+    /// zero on an older SDL, which would call every notch precise, so the
+    /// fraction is tested directly. INFERRED: a hi-res wheel that reports
+    /// sub-notch steps is also treated as precise, which is the right answer
+    /// for it.
+    fn wheel_is_precise(x: f32, y: f32) -> bool {
+        x.fract() != 0.0 || y.fract() != 0.0
     }
 
     /// Read `T` out of a raw event.
@@ -2854,6 +2875,8 @@ pub mod video {
                         window: e.window,
                         x: e.x,
                         y: e.y,
+                        precise: wheel_is_precise(e.x, e.y),
+                        inverted: e.direction == MOUSEWHEEL_FLIPPED,
                     }
                 }
                 event_type::PINCH_BEGIN | event_type::PINCH_UPDATE | event_type::PINCH_END => {
@@ -2906,6 +2929,15 @@ pub mod video {
             }
             PinchPhase::Changed => scale,
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn only_fractional_wheel_steps_are_precise() {
+        assert!(!wheel_is_precise(0.0, 1.0));
+        assert!(!wheel_is_precise(-2.0, 3.0));
+        assert!(wheel_is_precise(0.0, 0.3));
+        assert!(wheel_is_precise(-0.5, 2.0));
     }
 
     #[cfg(test)]

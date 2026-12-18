@@ -44,6 +44,16 @@ struct Event {
     delta: NSPoint,
     magnification: CGFloat,
     phase: u64,
+    /// `-momentumPhase`: nonzero only on the synthesised inertia of a precise
+    /// scroll. See `crate::inertia`.
+    momentum_phase: u64,
+    /// `-scrollingDeltaX/Y` in points, which differs from `delta` (lines) only
+    /// when `precise`.
+    scrolling: NSPoint,
+    /// `-hasPreciseScrollingDeltas`.
+    precise: bool,
+    /// `-isDirectionInvertedFromDevice`.
+    inverted: bool,
     /// The window the event is in, unretained: an event lives for one dispatch
     /// and the window that made it outlives that.
     window: Id,
@@ -109,6 +119,13 @@ reader! {
     delta_y -> CGFloat { |e| e.delta.y },
     magnification -> CGFloat { |e| e.magnification },
     phase -> u64 { |e| e.phase },
+    momentum_phase -> u64 { |e| e.momentum_phase },
+    has_precise_scrolling_deltas -> u8 { |e| e.precise as u8 },
+    is_direction_inverted -> u8 { |e| e.inverted as u8 },
+    // A stepped wheel has no points of its own, so it answers its line count,
+    // as before; only a precise event carries a separate point delta.
+    scrolling_delta_x -> CGFloat { |e| if e.precise { e.scrolling.x } else { e.delta.x } },
+    scrolling_delta_y -> CGFloat { |e| if e.precise { e.scrolling.y } else { e.delta.y } },
     characters -> Id { |e| e.characters },
     window -> Id { |e| e.window },
     is_a_repeat -> u8 { |e| e.repeat as u8 },
@@ -116,12 +133,6 @@ reader! {
     data1 -> isize { |e| e.data1 },
     data2 -> isize { |e| e.data2 },
     tracking_area -> Id { |e| e.tracking_area },
-}
-
-/// SDL wheel events have no momentum phase; pinch phases are stored separately.
-unsafe extern "C" fn no_phase(_receiver: Id, _sel: Sel) -> u64 {
-    // `NSEventPhaseNone`.
-    0
 }
 
 unsafe extern "C" fn no(_receiver: Id, _sel: Sel) -> u8 {
@@ -229,6 +240,10 @@ pub struct Fields {
     pub delta: NSPoint,
     pub magnification: CGFloat,
     pub phase: u64,
+    pub momentum_phase: u64,
+    pub scrolling: NSPoint,
+    pub precise: bool,
+    pub inverted: bool,
     pub window: Id,
     pub characters: Id,
     pub key_code: u16,
@@ -258,6 +273,10 @@ pub fn make(fields: Fields) -> Id {
         (*event).delta = fields.delta;
         (*event).magnification = fields.magnification;
         (*event).phase = fields.phase;
+        (*event).momentum_phase = fields.momentum_phase;
+        (*event).scrolling = fields.scrolling;
+        (*event).precise = fields.precise;
+        (*event).inverted = fields.inverted;
         (*event).window = fields.window;
         (*event).characters = objc::arc::retain(fields.characters);
         (*event).key_code = fields.key_code;
@@ -337,6 +356,10 @@ pub fn fields_of(event: Id) -> Option<Fields> {
         delta: e.delta,
         magnification: e.magnification,
         phase: e.phase,
+        momentum_phase: e.momentum_phase,
+        scrolling: e.scrolling,
+        precise: e.precise,
+        inverted: e.inverted,
         window: e.window,
         characters: e.characters,
         key_code: e.key_code,
@@ -689,17 +712,17 @@ pub(crate) fn install() {
         "clickCount" => click_count, c"q16@0:8";
         "deltaX" => delta_x, c"d16@0:8";
         "deltaY" => delta_y, c"d16@0:8";
-        "scrollingDeltaX" => delta_x, c"d16@0:8";
-        "scrollingDeltaY" => delta_y, c"d16@0:8";
+        "scrollingDeltaX" => scrolling_delta_x, c"d16@0:8";
+        "scrollingDeltaY" => scrolling_delta_y, c"d16@0:8";
         "characters" => characters, c"@16@0:8";
         "charactersIgnoringModifiers" => characters, c"@16@0:8";
         "charactersByApplyingModifiers:" => characters_by_applying_modifiers, c"@24@0:8Q16";
         "window" => window, c"@16@0:8";
         "isARepeat" => is_a_repeat, c"c16@0:8";
         "phase" => phase, c"Q16@0:8";
-        "momentumPhase" => no_phase, c"Q16@0:8";
-        "hasPreciseScrollingDeltas" => no, c"c16@0:8";
-        "isDirectionInvertedFromDevice" => no, c"c16@0:8";
+        "momentumPhase" => momentum_phase, c"Q16@0:8";
+        "hasPreciseScrollingDeltas" => has_precise_scrolling_deltas, c"c16@0:8";
+        "isDirectionInvertedFromDevice" => is_direction_inverted, c"c16@0:8";
         "pressure" => pressure, c"f16@0:8";
         "windowNumber" => window_number, c"q16@0:8";
         // An event number counts *tracking* sequences on a Mac, and nothing
@@ -954,6 +977,46 @@ mod tests {
                 super::magnification(event, objc::sel::get("magnification")),
                 0.0
             );
+        }
+    }
+
+    #[test]
+    fn precise_wheels_answer_points_and_phases_and_stepped_ones_lines() {
+        crate::bootstrap();
+        let precise = make(Fields {
+            kind: kind::SCROLL_WHEEL,
+            delta: NSPoint { x: 0.0, y: 0.5 },
+            scrolling: NSPoint { x: 0.0, y: 5.0 },
+            precise: true,
+            inverted: true,
+            momentum_phase: phase::CHANGED,
+            ..Fields::default()
+        });
+        let stepped = make(Fields {
+            kind: kind::SCROLL_WHEEL,
+            delta: NSPoint { x: 0.0, y: 2.0 },
+            ..Fields::default()
+        });
+        // SAFETY: events this test made, with the readers' declared signatures.
+        unsafe {
+            let sel = |n| objc::sel::get(n);
+            assert_eq!(
+                super::scrolling_delta_y(precise, sel("scrollingDeltaY")),
+                5.0
+            );
+            assert_eq!(super::delta_y(precise, sel("deltaY")), 0.5);
+            assert_eq!(super::has_precise_scrolling_deltas(precise, sel("x")), 1);
+            assert_eq!(super::is_direction_inverted(precise, sel("x")), 1);
+            assert_eq!(
+                super::momentum_phase(precise, sel("momentumPhase")),
+                phase::CHANGED
+            );
+            assert_eq!(
+                super::scrolling_delta_y(stepped, sel("scrollingDeltaY")),
+                2.0
+            );
+            assert_eq!(super::has_precise_scrolling_deltas(stepped, sel("x")), 0);
+            assert_eq!(super::momentum_phase(stepped, sel("momentumPhase")), 0);
         }
     }
 }
