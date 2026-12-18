@@ -571,7 +571,10 @@ fn layout_for(host: &Host, child: &Child, canvas: Rect) -> Layout {
         true => layout(canvas, 0, revealed, DIALOG_UP.get()),
         false => wanted,
     };
-    if !chosen.see_through {
+    // A held turn must not clear the class it just set, or the next turn finds
+    // it off, sets it again and holds again for ever, so the overscan is never
+    // applied.
+    if !chosen.see_through && !held {
         host.window.set_see_through(false);
     }
     if chosen.overscan != child.overscan || held {
