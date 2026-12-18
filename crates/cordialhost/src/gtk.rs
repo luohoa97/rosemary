@@ -67,6 +67,9 @@ api! {
     gtk_window_set_default_size: fn(Ptr, c_int, c_int);
     gtk_window_present: fn(Ptr);
     gtk_window_destroy: fn(Ptr);
+    gtk_window_fullscreen: fn(Ptr);
+    gtk_window_unfullscreen: fn(Ptr);
+    gtk_window_is_fullscreen: fn(Ptr) -> c_int;
     gtk_widget_add_css_class: fn(Ptr, *const c_char);
     gtk_widget_set_hexpand: fn(Ptr, c_int);
     gtk_widget_set_vexpand: fn(Ptr, c_int);
