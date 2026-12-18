@@ -12,6 +12,8 @@
 , webkitgtk_6_0
 , libxkbcommon
 , wayland
+, gtk4
+, libadwaita
 , glib-networking
 , gst_all_1
 , steamclient
@@ -29,6 +31,12 @@ let
       webkitgtk_6_0
       libxkbcommon
       wayland
+      # crates/cordialhost opens these by soname to host the window Cordial
+      # embeds Rosemary in. GTK comes with WebKitGTK's closure, but libadwaita
+      # does not, and a bundle that relied on the host's would fail on any
+      # host without it. libwayland-client is wayland's, above.
+      gtk4
+      libadwaita
     ];
 
   # WebKitGTK's media pipelines. GStreamer looks for plugins only in its own
