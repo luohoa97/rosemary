@@ -807,16 +807,13 @@ unsafe extern "C" fn load_failed(
 
 unsafe extern "C" fn web_process_terminated(_gtk: Ptr, reason: c_int, data: Ptr) {
     eprintln!("rosemary: webkit: the web process terminated (reason {reason})");
-    let Some(view) = delegates(data as usize) else {
-        return;
-    };
-    const SELECTOR: &str = "webViewWebContentProcessDidTerminate:";
-    if engine::responds(view.navigation, SELECTOR) {
-        // SAFETY: the delegate answers the selector.
-        unsafe {
-            send!(view.navigation, "webViewWebContentProcessDidTerminate:", view.object => Id; ())
-        };
-    }
+    // A page with no web process is not coming back: close it the way
+    // `window.close()` does, so the dialog goes and the guest hears
+    // `webViewDidClose:`. Leaving it up held a dead dialog, and the guest's
+    // termination handler was followed seconds later by an abort (INFERRED
+    // link; the handler is the guest's own code).
+    // SAFETY: the signal's own arguments.
+    unsafe { page_closed(_gtk, data) };
 }
 
 /// A page asked for a new window. The UI delegate is asked for a view, as
@@ -1657,7 +1654,12 @@ pub fn tick(engine: &Engine) {
     });
     for (id, object, gtk, surface) in views {
         let (object, gtk) = (object as Id, gtk as Ptr);
-        let hidden = appkit::view::is_hidden_or_has_hidden_ancestor(object);
+        // A fully transparent view is as hidden as one marked so: a guest
+        // renders a page it never means anyone to see this way, and a dialog
+        // for it is a window nobody asked for (INFERRED from the report; the
+        // guest's real way of hiding it is unobserved).
+        let hidden = appkit::view::is_hidden_or_has_hidden_ancestor(object)
+            || appkit::view::effective_alpha(object) <= 0.0;
         // SAFETY: a live view, registered while it is.
         let window = unsafe { appkit::view::window_of(object) };
         let frame = unsafe { appkit::view::presentation_frame(object) };

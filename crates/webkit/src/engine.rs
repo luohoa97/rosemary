@@ -101,6 +101,17 @@ fn start() -> Result<Engine, String> {
             // `gtk_init`, and now would only warn. The program name is the
             // host's too: it gives the window its app id, and
             // `g_set_prgname` here would replace it.
+            //
+            // The web process is spawned from this environment. Its dma-buf
+            // renderer asks for the default EGL display, which an AppImage
+            // without the host's EGL vendor files cannot give, and WebKit
+            // aborts the process with EGL_BAD_PARAMETER. Software
+            // composition does not need that display. A value the user set
+            // is theirs.
+            if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+                // SAFETY: before any web process or WebKit thread exists.
+                unsafe { std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1") };
+            }
             None
         }
         None => Some(start_private_display(api)?),
