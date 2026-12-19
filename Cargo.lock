@@ -2966,7 +2966,7 @@ dependencies = [
 
 [[package]]
 name = "rosemary"
-version = "0.5.20"
+version = "0.5.22"
 dependencies = [
  "appkit",
  "applicationservices",
