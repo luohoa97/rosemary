@@ -5775,6 +5775,22 @@ impl Swapchain {
 
         // SAFETY: recording into a command buffer this call owns; every image
         // named below belongs to this device.
+        // The sizes a resize race shows up in: the guest's drawable against
+        // the swapchain it lands in. Logged when the pair changes.
+        {
+            static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let pair = (u64::from(source.width) << 48
+                | u64::from(source.height) << 32
+                | u64::from(self.extent.width) << 16
+                | u64::from(self.extent.height))
+                | 1 << 63;
+            if LAST.swap(pair, Ordering::Relaxed) != pair {
+                gpu::trace(format!(
+                    "present size: drawable {}x{} into swapchain {}x{}",
+                    source.width, source.height, self.extent.width, self.extent.height
+                ));
+            }
+        }
         unsafe {
             prepare_source(device, command_buffer, source.image);
             let whole = [
@@ -6057,6 +6073,34 @@ unsafe fn keep_top_left(
             z: 1,
         },
     ];
+    // EXPERIMENT: stretch the old frame over the whole new image instead of
+    // leaving a black L, for comparing on a real display.
+    #[static_init::dynamic]
+    static SCALE: bool = std::env::var("ROSEMARY_RESIZE_SNAPSHOT").as_deref() == Ok("scale");
+    if *SCALE {
+        let corner = |image: &GpuImage| {
+            [
+                vk::Offset3D { x: 0, y: 0, z: 0 },
+                vk::Offset3D {
+                    x: image.width.max(1) as i32,
+                    y: image.height.max(1) as i32,
+                    z: 1,
+                },
+            ]
+        };
+        unsafe {
+            blit(
+                device,
+                command_buffer,
+                old.image,
+                corner(old),
+                new.image,
+                vk::ImageLayout::GENERAL,
+                corner(new),
+            );
+        }
+        return;
+    }
     unsafe {
         device.cmd_clear_color_image(
             command_buffer,

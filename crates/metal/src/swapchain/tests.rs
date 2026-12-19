@@ -492,7 +492,7 @@ fn single_layer_fast_path_requires_an_owned_opaque_full_window() {
 }
 
 #[test]
-fn display_sync_selects_fifo_and_its_absence_the_fastest_unsynced_mode() {
+fn display_sync_selects_fifo_and_its_absence_immediate_only_where_offered() {
     if std::env::var_os("ROSEMARY_METAL_PRESENTATION_MODE").is_some() {
         return;
     }
@@ -511,7 +511,7 @@ fn display_sync_selects_fifo_and_its_absence_the_fastest_unsynced_mode() {
             &[vk::PresentModeKHR::FIFO, vk::PresentModeKHR::MAILBOX],
             false
         ),
-        vk::PresentModeKHR::MAILBOX
+        vk::PresentModeKHR::FIFO
     );
     assert_eq!(
         choose_present_mode(&[vk::PresentModeKHR::FIFO], false),
