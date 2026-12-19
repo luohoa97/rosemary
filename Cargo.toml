@@ -4,7 +4,7 @@ members = ["crates/*"]
 exclude = ["third_party"]
 
 [workspace.package]
-version = "0.5.22"
+version = "0.5.23"
 edition = "2024"
 license = "GPL-3.0-only"
 
