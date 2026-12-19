@@ -6612,9 +6612,15 @@ fn a_drawn_render_variant_is_compiled_by_the_next_pipeline_state() {
     if std::env::var_os("ROSEMARY_METAL_PREWARM").is_some_and(|value| value == "0")
         || metal_translate::cache::directory().is_none()
     {
-        assert!(!again.has_variant(&key), "prewarm off compiles nothing ahead");
+        assert!(
+            !again.has_variant(&key),
+            "prewarm off compiles nothing ahead"
+        );
     } else {
-        assert!(again.has_variant(&key), "the drawn variant was compiled ahead");
+        assert!(
+            again.has_variant(&key),
+            "the drawn variant was compiled ahead"
+        );
     }
 }
 
@@ -6637,9 +6643,16 @@ fn a_dispatched_compute_size_is_compiled_by_the_next_pipeline_state() {
     if std::env::var_os("ROSEMARY_METAL_PREWARM").is_some_and(|value| value == "0")
         || metal_translate::cache::directory().is_none()
     {
-        assert_eq!(again.variant_count(), 0, "prewarm off compiles nothing ahead");
+        assert_eq!(
+            again.variant_count(),
+            0,
+            "prewarm off compiles nothing ahead"
+        );
     } else {
-        assert!(again.has_variant([3, 5, 1]), "the recorded size was compiled ahead");
+        assert!(
+            again.has_variant([3, 5, 1]),
+            "the recorded size was compiled ahead"
+        );
     }
 }
 

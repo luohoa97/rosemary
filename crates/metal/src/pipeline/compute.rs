@@ -13,6 +13,8 @@ pub(crate) struct ComputePipeline {
     variants: Mutex<crate::hash::FastMap<[u32; 3], vk::Pipeline>>,
     /// What the prewarm record names this pipeline by.
     identity: super::warm::Identity,
+    /// Compiles started when the state was made, which a dispatch waits on.
+    ahead: super::ahead::Ahead,
     /// `ROSEMARY_METAL_PROFILE`: what its dispatches are totalled under.
     pub profile_label: Option<std::sync::Arc<str>>,
 }
@@ -36,10 +38,25 @@ impl ComputePipeline {
             inline_samplers: inline_samplers(gpu, &entry.resources),
             variants: Mutex::new(Default::default()),
             identity: super::warm::identity(&entry.words, &entry.name, gpu.driver_uuid()),
+            ahead: Default::default(),
             profile_label: crate::profile::pipeline_label(&[entry]),
         };
-        pipeline.prewarm();
         Ok(pipeline)
+    }
+
+    /// Start compiling the sizes a previous launch dispatched, beside the
+    /// game's other work.
+    pub fn compile_ahead(&self) {
+        // SAFETY: the state waits for its compiles before it is freed, and
+        // `prewarm` only reads fields behind locks or immutable after creation;
+        // `device` is never touched from it.
+        struct Shared(*const ComputePipeline);
+        unsafe impl Send for Shared {}
+        let this = Shared(self);
+        self.ahead.start(move || {
+            let this = this;
+            unsafe { &*this.0 }.prewarm();
+        });
     }
 
     /// Compile the sizes this pipeline was dispatched with last launch, so
@@ -75,12 +92,14 @@ impl ComputePipeline {
     /// How many Vulkan pipelines this one has compiled.
     #[cfg(test)]
     pub fn variant_count(&self) -> usize {
+        self.ahead.wait();
         self.variants.lock().expect("compute pipeline cache").len()
     }
 
     /// Whether the variant for `size` is compiled.
     #[cfg(test)]
     pub fn has_variant(&self, size: [u32; 3]) -> bool {
+        self.ahead.wait();
         self.variants
             .lock()
             .expect("compute pipeline cache")
@@ -90,6 +109,17 @@ impl ComputePipeline {
     /// The Vulkan pipeline for one Metal threadgroup size, compiled now if
     /// no dispatch has asked for it before.
     pub fn variant(&self, size: [u32; 3]) -> Result<vk::Pipeline, String> {
+        let made = self
+            .variants
+            .lock()
+            .expect("compute pipeline cache")
+            .get(&size)
+            .copied();
+        if let Some(pipeline) = made {
+            return Ok(pipeline);
+        }
+        // The compiles begun at creation may be making this one.
+        self.ahead.wait();
         self.compile(size, true)
     }
 
@@ -180,6 +210,8 @@ pub(super) unsafe extern "C" fn compute_pipeline_max_threads(receiver: Id, _sel:
 pub(super) unsafe extern "C" fn compute_pipeline_dealloc(receiver: Id, _sel: Sel) {
     // SAFETY: a compute pipeline state of this crate's.
     let state = unsafe { object::body::<ComputePipeline>(receiver) };
+    // Compiles started at creation read this state and make its variants.
+    state.ahead.wait();
     if !crate::resource::leaking() {
         let variants = std::mem::take(&mut *state.variants.lock().expect("compute pipeline cache"));
         destroy_variants(state.gpu, variants.into_values());
