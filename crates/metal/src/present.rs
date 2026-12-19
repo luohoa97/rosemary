@@ -98,6 +98,21 @@ pub(crate) struct Drawable {
 struct Presentation {
     handlers: Vec<usize>,
     presented_time: f64,
+    /// When this use may reach the screen, where the guest said.
+    timing: Option<Timing>,
+    /// When this use was handed to its window, which its `presentedTime`
+    /// reports once the window is done with it.
+    shown: Option<f64>,
+}
+
+/// When a drawable may reach the screen.
+#[derive(Clone, Copy)]
+pub(crate) enum Timing {
+    /// `-presentAtTime:`: no sooner than this host time, in seconds.
+    At(f64),
+    /// `-presentAfterMinimumDuration:`: once the layer's previous frame has
+    /// been on the screen this many seconds.
+    AfterMinimumDuration(f64),
 }
 
 /// Three drawable images let the guest record ahead without ever writing an
@@ -145,8 +160,21 @@ type DrawableCache = (std::sync::Mutex<Vec<Cached>>, std::sync::Condvar);
 
 static CACHE: DrawableCache = (std::sync::Mutex::new(Vec::new()), std::sync::Condvar::new());
 
+/// When each layer's latest frame was handed to its window, which a minimum
+/// duration counts from. Only the presentation worker, which hands a layer's
+/// frames over in order, writes it.
+static SHOWN: Mutex<Vec<(usize, f64)>> = Mutex::new(Vec::new());
+
 /// `-[CAMetalLayer nextDrawable]`.
-pub(crate) unsafe extern "C" fn next_drawable(receiver: Id, _sel: Sel) -> Id {
+pub(crate) unsafe extern "C" fn next_drawable(receiver: Id, sel: Sel) -> Id {
+    let start = crate::stats::timer();
+    // SAFETY: forwards this call's own arguments.
+    let drawable = unsafe { vend_next_drawable(receiver, sel) };
+    crate::stats::finish_timer(crate::stats::Counter::NextDrawableMicros, start);
+    drawable
+}
+
+unsafe fn vend_next_drawable(receiver: Id, _sel: Sel) -> Id {
     let device = send_id(receiver, "device");
     let device = if device.is_null() {
         // SAFETY: called on the Metal framework's own thread.
@@ -459,6 +487,10 @@ fn forget_layer(layer: Id) {
         }
     }
     drop(cache);
+    SHOWN
+        .lock()
+        .expect("shown frames")
+        .retain(|&(shown, _)| shown != layer as usize);
     for slot in &slots {
         debug_assert_eq!(slot.state, SlotState::Available);
         // SAFETY: a drawable of this crate's, which the cache still holds.
@@ -472,6 +504,7 @@ fn forget_layer(layer: Id) {
 /// the same drawable is ignored rather than creating two owners of one image.
 pub(crate) fn submit(drawable: Id) -> bool {
     crate::background::pace();
+    note_guest_present();
     let mut cache = CACHE.0.lock().expect("drawable cache");
     let Some(slot) = cache
         .iter_mut()
@@ -483,6 +516,76 @@ pub(crate) fn submit(drawable: Id) -> bool {
     slot.submit()
 }
 
+/// The longest the guest went between two presents, as it asked for them: a
+/// long one here with a short one at the window is the guest's own stall.
+fn note_guest_present() {
+    if !crate::stats::enabled() {
+        return;
+    }
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let now = std::time::Instant::now();
+    if let Some(last) = LAST.lock().expect("guest present").replace(now) {
+        crate::stats::peak(
+            crate::stats::Counter::GuestPresentGapPeakMicros,
+            (now - last).as_micros() as u64,
+        );
+    }
+}
+
+/// [`submit`], for a drawable which reaches the screen only as `timing` allows.
+pub(crate) fn submit_timed(drawable: Id, timing: Timing) -> bool {
+    if !submit(drawable) {
+        return false;
+    }
+    // A duration of zero or less, or NaN, asks for no minimum at all.
+    if let Timing::AfterMinimumDuration(duration) = timing
+        && (duration.is_nan() || duration <= 0.0)
+    {
+        return true;
+    }
+    // SAFETY: `submit` found it in the cache, so it is this crate's.
+    unsafe { object::body::<Drawable>(drawable) }
+        .presentation
+        .lock()
+        .expect("drawable presentation")
+        .timing = Some(timing);
+    true
+}
+
+/// How much longer a timed drawable stays off the screen.
+fn held_back(described: &Drawable) -> Option<PresentAttempt> {
+    let timing = described
+        .presentation
+        .lock()
+        .expect("drawable presentation")
+        .timing?;
+    let due = match timing {
+        Timing::At(time) => time,
+        // From the previous frame's hand-over, not from the window letting it
+        // go: a direct presentation keeps its drawable until a newer one
+        // replaces it, which would hold every frame until an idle snapshot.
+        Timing::AfterMinimumDuration(duration) => {
+            let layer = described.layer as usize;
+            // A layer which has never shown a frame has nothing to wait for.
+            let shown = SHOWN
+                .lock()
+                .expect("shown frames")
+                .iter()
+                .find(|&&(shown, _)| shown == layer)
+                .map(|&(_, time)| time)?;
+            shown + duration
+        }
+    };
+    // A time already past, or NaN, is due now.
+    let remaining = due - darwin::mach::media_time();
+    (remaining > 0.0).then(|| {
+        PresentAttempt::Scheduled(
+            std::time::Duration::try_from_secs_f64(remaining).unwrap_or(std::time::Duration::MAX),
+        )
+    })
+}
+
+/// Whether a drawable is submitted and not yet back in its ring.
 #[cfg(test)]
 pub(crate) fn drawable_is_submitted_for_test(drawable: Id) -> bool {
     CACHE
@@ -534,17 +637,37 @@ pub(crate) fn complete(drawable: Id) {
     retired.release();
 }
 
-/// Hand this use's presented handlers the drawable. One never presented
-/// reports a `presentedTime` of zero, as Metal's does.
+fn record_shown(layer: usize, time: f64) {
+    let mut shown = SHOWN.lock().expect("shown frames");
+    match shown.iter_mut().find(|(shown, _)| *shown == layer) {
+        Some((_, last)) => *last = time,
+        None => shown.push((layer, time)),
+    }
+}
+
+/// Note when this use was handed to its window, or `None` when the window
+/// turned it away.
+fn set_shown(described: &Drawable, time: Option<f64>) {
+    described
+        .presentation
+        .lock()
+        .expect("drawable presentation")
+        .shown = time;
+}
+
+/// End this use of the drawable, handing its presented handlers the drawable.
+/// One never presented reports a `presentedTime` of zero, as Metal's does.
 fn run_presented_handlers(drawable: Id, presented: bool) {
     // SAFETY: a drawable of this crate's; the cache still holds it.
     let presentation = &unsafe { object::body::<Drawable>(drawable) }.presentation;
     let handlers = {
         let mut presentation = presentation.lock().expect("drawable presentation");
+        let shown = presentation.shown.take();
         presentation.presented_time = match presented {
-            true => darwin::mach::media_time(),
+            true => shown.unwrap_or_else(darwin::mach::media_time),
             false => 0.0,
         };
+        presentation.timing = None;
         std::mem::take(&mut presentation.handlers)
     };
     for block in handlers {
@@ -591,6 +714,22 @@ unsafe extern "C" fn drawable_layer(receiver: Id, _sel: Sel) -> Id {
 
 unsafe extern "C" fn drawable_present(receiver: Id, _sel: Sel) {
     if submit(receiver) {
+        enqueue(objc::arc::retain(receiver));
+    }
+}
+
+unsafe extern "C" fn drawable_present_at_time(receiver: Id, _sel: Sel, time: f64) {
+    if submit_timed(receiver, Timing::At(time)) {
+        enqueue(objc::arc::retain(receiver));
+    }
+}
+
+unsafe extern "C" fn drawable_present_after_minimum_duration(
+    receiver: Id,
+    _sel: Sel,
+    duration: f64,
+) {
+    if submit_timed(receiver, Timing::AfterMinimumDuration(duration)) {
         enqueue(objc::arc::retain(receiver));
     }
 }
@@ -774,7 +913,9 @@ pub(crate) fn dispatch_batch(
             continue;
         }
         match present(drawable) {
-            PresentAttempt::Deferred | PresentAttempt::DeferredBusy => {
+            PresentAttempt::Deferred
+            | PresentAttempt::DeferredBusy
+            | PresentAttempt::Scheduled(_) => {
                 if let Some(window) = window {
                     blocked.insert(window);
                 }
@@ -823,12 +964,24 @@ fn present_worker(gpu: &'static Gpu) {
         };
         let submitted = batch.len();
         let mut has_busy_deferral = false;
+        let mut has_retry = false;
+        let mut next_due: Option<std::time::Duration> = None;
         let deferred = dispatch_batch(
             batch,
             |drawable| drawable_window(drawable as Id),
             |drawable| {
                 let result = enqueue_swapchain(drawable as Id);
-                has_busy_deferral |= result == PresentAttempt::DeferredBusy;
+                match result {
+                    PresentAttempt::Deferred => has_retry = true,
+                    PresentAttempt::DeferredBusy => {
+                        has_retry = true;
+                        has_busy_deferral = true;
+                    }
+                    PresentAttempt::Scheduled(due) => {
+                        next_due = Some(next_due.map_or(due, |next| next.min(due)));
+                    }
+                    PresentAttempt::Handled | PresentAttempt::Readback => {}
+                }
                 result
             },
             |drawable, result| {
@@ -842,18 +995,27 @@ fn present_worker(gpu: &'static Gpu) {
             },
         );
         if !deferred.is_empty() {
-            deferred_streak = if deferred.len() == submitted {
-                deferred_streak.saturating_add(1)
-            } else {
-                0
-            };
+            // A drawable waiting for its time to present is on time, not
+            // failing, so it neither backs off nor polls.
+            let retry = has_retry.then(|| {
+                deferred_streak = if deferred.len() == submitted {
+                    deferred_streak.saturating_add(1)
+                } else {
+                    0
+                };
+                presenter_retry_delay(deferred_streak, has_busy_deferral)
+            });
+            if !has_retry {
+                deferred_streak = 0;
+            }
+            let delay = retry
+                .into_iter()
+                .chain(next_due)
+                .min()
+                .expect("every deferral has a retry or a due time");
             // A producer may have notified while this batch was in flight.
             // The queue check must precede the condvar wait under one lock.
-            presenter.requeue_deferred(
-                deferred,
-                presenter_retry_delay(deferred_streak, has_busy_deferral),
-                observed_progress,
-            );
+            presenter.requeue_deferred(deferred, delay, observed_progress);
         } else {
             deferred_streak = 0;
         }
@@ -1027,6 +1189,25 @@ fn busy_deferred_frame_stays_ahead_of_later_frames() {
 
 #[cfg(test)]
 #[test]
+fn frame_held_for_its_time_holds_only_its_own_window() {
+    use std::collections::VecDeque;
+    let mut completed = Vec::new();
+    let deferred = dispatch_batch(
+        VecDeque::from([1, 2, 3]),
+        |frame| Some(if frame == 2 { 20 } else { 10 }),
+        |frame| match frame {
+            1 => PresentAttempt::Scheduled(std::time::Duration::from_millis(100)),
+            2 => PresentAttempt::Handled,
+            _ => panic!("a later frame overtook one held for its time"),
+        },
+        |frame, outcome| completed.push((frame, outcome)),
+    );
+    assert_eq!(completed, [(2, PresentAttempt::Handled)]);
+    assert_eq!(deferred, VecDeque::from([1, 3]));
+}
+
+#[cfg(test)]
+#[test]
 fn cpu_readback_window_surface_requires_the_sdl_video_thread() {
     // SDL's video owner is a process-global OS thread, not a libtest worker.
     // Keep this actual SDL surface assertion while avoiding four-thread suite
@@ -1158,6 +1339,8 @@ pub(crate) enum PresentAttempt {
     /// An existing swapchain is temporarily busy; do not starve its three
     /// already-submitted drawables behind a long timer.
     DeferredBusy,
+    /// Held back this much longer by its timing.
+    Scheduled(std::time::Duration),
 }
 
 pub(crate) fn enqueue_swapchain(drawable: Id) -> PresentAttempt {
@@ -1166,6 +1349,27 @@ pub(crate) fn enqueue_swapchain(drawable: Id) -> PresentAttempt {
     }
     // SAFETY: a drawable of this crate's, checked above.
     let described = unsafe { object::body::<Drawable>(drawable) };
+    if let Some(held) = held_back(described) {
+        return held;
+    }
+    // FIXME (ACCURACY): a frame counts as shown when it is handed to its
+    // window, not at the refresh which shows it; Vulkan does not report that.
+    let handed_over = darwin::mach::media_time();
+    // Before the hand-over: the window may finish with it on another thread
+    // before `show` returns.
+    set_shown(described, Some(handed_over));
+    let result = show(drawable, described);
+    match result {
+        PresentAttempt::Deferred | PresentAttempt::DeferredBusy => set_shown(described, None),
+        PresentAttempt::Handled | PresentAttempt::Readback => {
+            record_shown(described.layer as usize, handed_over)
+        }
+        PresentAttempt::Scheduled(_) => unreachable!("only timing schedules a drawable"),
+    }
+    result
+}
+
+fn show(drawable: Id, described: &Drawable) -> PresentAttempt {
     // SAFETY: a drawable's texture is this crate's.
     let texture = unsafe { object::body_ref::<Texture>(described.texture) };
     // SAFETY: a `CAMetalLayer` this runtime made.
@@ -1728,6 +1932,8 @@ pub(crate) fn install() {
         "texture" => drawable_texture, c"@16@0:8";
         "layer" => drawable_layer, c"@16@0:8";
         "present" => drawable_present, c"v16@0:8";
+        "presentAtTime:" => drawable_present_at_time, c"v24@0:8d16";
+        "presentAfterMinimumDuration:" => drawable_present_after_minimum_duration, c"v24@0:8d16";
         "drawableID" => drawable_id, c"Q16@0:8";
         "addPresentedHandler:" => add_presented_handler, c"v24@0:8@?16";
         "presentedTime" => presented_time, c"d16@0:8";
