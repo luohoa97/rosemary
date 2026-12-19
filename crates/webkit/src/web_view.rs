@@ -1390,9 +1390,124 @@ fn did_close(id: usize) {
         return;
     };
     const SELECTOR: &str = "webViewDidClose:";
-    if engine::responds(view.ui, SELECTOR) {
+    let answers = engine::responds(view.ui, SELECTOR);
+    if engine::tracing() {
+        eprintln!(
+            "rosemary: webkit: view {id}: closed; the UI delegate {} {SELECTOR}",
+            if answers {
+                "answers"
+            } else {
+                "does not answer"
+            }
+        );
+    }
+    if answers {
         // SAFETY: the delegate answers the selector, `void (id, SEL, id)`.
         unsafe { send!(view.ui, "webViewDidClose:", view.object => Id; ()) };
+    } else {
+        drive_guest_close(view.object);
+    }
+}
+
+/// How a guest that never hears of our dialog closing is asked to close.
+enum GuestClose {
+    /// Press the close button its own chrome draws around the page.
+    Button,
+    /// Click at this offset in points from the view's top left corner,
+    /// where the guest's close button is, for a guest whose button is not
+    /// found.
+    Click(f32, f32),
+    None,
+}
+
+fn guest_close_mode() -> GuestClose {
+    match std::env::var("ROSEMARY_WEBVIEW_CLOSE").as_deref() {
+        Ok("none") => GuestClose::None,
+        Ok(spec) if spec.starts_with("click:") => {
+            let mut parts = spec["click:".len()..].split(',');
+            match (
+                parts.next().and_then(|v| v.parse().ok()),
+                parts.next().and_then(|v| v.parse().ok()),
+            ) {
+                (Some(dx), Some(dy)) => GuestClose::Click(dx, dy),
+                _ => GuestClose::Button,
+            }
+        }
+        _ => GuestClose::Button,
+    }
+}
+
+/// The guest frames the page in a container with a top bar holding a close
+/// button, drawn and wired by the guest, and it drops the view only when that
+/// button is used: it has no `webViewDidClose:` to hear of ours. Closing our
+/// dialog left that frame up around an empty body.
+///
+/// The button is the leftmost `NSButton` in the closest ancestor of the web
+/// view that holds one outside the web view itself.
+fn guest_close_button(object: Id) -> Option<Id> {
+    const DEPTH: usize = 6;
+    let mut ancestor = object;
+    for _ in 0..DEPTH {
+        // SAFETY: a live view and its superviews.
+        ancestor = unsafe { appkit::view::superview_of(ancestor) };
+        if ancestor.is_null() {
+            return None;
+        }
+        let mut buttons = Vec::new();
+        collect_buttons(ancestor, object, 0, &mut buttons);
+        let leftmost = buttons.into_iter().min_by(|a, b| {
+            let x = |v: &Id| appkit::view::rect_in_window(*v).origin.x;
+            x(a).total_cmp(&x(b))
+        });
+        if leftmost.is_some() {
+            return leftmost;
+        }
+    }
+    None
+}
+
+fn collect_buttons(view: Id, skip: Id, depth: usize, found: &mut Vec<Id>) {
+    const DEPTH: usize = 6;
+    if view == skip || depth > DEPTH {
+        return;
+    }
+    if depth > 0 && engine::responds(view, "performClick:") {
+        found.push(view);
+    }
+    // SAFETY: a live view.
+    for child in unsafe { appkit::view::children(view) } {
+        collect_buttons(child, skip, depth + 1, found);
+    }
+}
+
+fn drive_guest_close(object: Id) {
+    let mode = guest_close_mode();
+    if matches!(mode, GuestClose::None) {
+        return;
+    }
+    if let Some(button) = guest_close_button(object) {
+        // SAFETY: a button that answers `-performClick:`, `void (id, SEL, id)`.
+        unsafe { send!(button, "performClick:", button => Id; ()) };
+        if engine::tracing() {
+            eprintln!("rosemary: webkit: pressed the guest's close button");
+        }
+        return;
+    }
+    // SAFETY: a live view, on the pump thread.
+    let Some(frame) = (unsafe { appkit::view::presentation_frame(object) }) else {
+        return;
+    };
+    if let GuestClose::Click(dx, dy) = mode {
+        const LEFT: u8 = 1;
+        let window = sdl3::video::window_id(frame.window);
+        let density = f64::from(sdl3::video::window_pixel_density(frame.window)).max(1.0);
+        let x = (f64::from(frame.x) / density) as f32 + dx;
+        let y = (f64::from(frame.y) / density) as f32 + dy;
+        appkit::script::drive::button(window, LEFT, true, 1, x, y);
+        appkit::script::drive::button(window, LEFT, false, 1, x, y);
+    }
+    if engine::tracing() {
+        eprintln!("rosemary: webkit: no close button found for the guest's view");
     }
 }
 
@@ -2359,7 +2474,9 @@ fn appkit_host_trace() -> bool {
 fn key(receiver: Id, event: Id, pressed: bool) {
     let Some((engine, _)) = surface_of(receiver) else {
         if engine::tracing() || appkit_host_trace() {
-            eprintln!("rosemary: webkit: key dropped: the view has no page surface or there is no engine");
+            eprintln!(
+                "rosemary: webkit: key dropped: the view has no page surface or there is no engine"
+            );
         }
         return;
     };
