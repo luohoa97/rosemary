@@ -79,7 +79,20 @@ struct Child {
     /// a fullscreen change); the subsurface is on the old one until it is
     /// attached again.
     surface: usize,
+    /// `ROSEMARY_HOLD_GEOMETRY`: when a move was first held back, and when the
+    /// engine's buffer first had the size asked for.
+    held_since: Option<std::time::Instant>,
+    settled_since: Option<std::time::Instant>,
 }
+
+/// `ROSEMARY_HOLD_GEOMETRY=1`, an experiment: a move of the game's surface
+/// waits until the engine has drawn at the new size for `HOLD_SETTLE`, or
+/// `HOLD_LIMIT` passes, so the engine's first frames after a layout change
+/// (drawn for the old one) are shown where they were drawn for.
+#[static_init::dynamic]
+static HOLD_GEOMETRY: bool = std::env::var_os("ROSEMARY_HOLD_GEOMETRY").is_some();
+const HOLD_SETTLE: std::time::Duration = std::time::Duration::from_millis(80);
+const HOLD_LIMIT: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// A host window and what is in it. The child is dropped before the window,
 /// which its surface is a child of.
@@ -653,6 +666,8 @@ fn attach(host: &mut Host, sdl: sdl3::Window) -> bool {
         subsurface,
         backing,
         placed: None,
+        held_since: None,
+        settled_since: None,
         overscan: 0,
         behind_header: false,
         sizing: Sizing::default(),
@@ -800,7 +815,30 @@ fn place(host: &mut Host) -> bool {
     };
     let rect = chosen.surface;
     let first = child.placed.is_none();
-    let change = rect.change_from(child.placed);
+    let mut change = rect.change_from(child.placed);
+    let mut hold = false;
+    if *HOLD_GEOMETRY && change.moved && !first {
+        let now = std::time::Instant::now();
+        let held = *child.held_since.get_or_insert(now);
+        let engine = sdl3::video::window_size_in_pixels(child.sdl);
+        if engine == Some((rect.width, rect.height)) {
+            child.settled_since.get_or_insert(now);
+        } else {
+            child.settled_since = None;
+        }
+        hold = now.duration_since(held) < HOLD_LIMIT
+            && child
+                .settled_since
+                .is_none_or(|since| now.duration_since(since) < HOLD_SETTLE);
+        if hold {
+            trace!("place: holding move to {},{} (engine {engine:?})", rect.x, rect.y);
+            change.moved = false;
+        }
+    }
+    if !hold {
+        child.held_since = None;
+        child.settled_since = None;
+    }
     let _commits = sdl3::compositor::guard();
     let mut commit = false;
     if change.moved || first {
@@ -815,7 +853,9 @@ fn place(host: &mut Host) -> bool {
         host.window.queue_commit();
         commit = true;
     }
-    child.placed = Some(rect);
+    if !hold {
+        child.placed = Some(rect);
+    }
     child.overscan = chosen.overscan;
     child.behind_header = chosen.see_through;
     // The regions follow the canvas and whether a dialog is up, which does

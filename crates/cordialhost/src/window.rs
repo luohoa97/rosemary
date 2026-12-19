@@ -526,7 +526,15 @@ impl HostWindow {
                     })
                     .unwrap_or_default()
             };
-            trace!("regions: opaque rects {rects:?} (canvas hole {canvas:?})");
+            // GdkToplevelState: 0x2 maximized, 0x4 fullscreen, 0x10 focused,
+            // 0x20 tiled (and its four edges); a tiled or maximized toplevel
+            // loses its rounded corners.
+            let state = (api.gdk_toplevel_get_state)(surface);
+            trace!(
+                "regions: opaque rects {rects:?} (canvas hole {canvas:?}) \
+                 see_through={} toplevel_state={state:#x} window {window:?} surface {size:?}",
+                self.see_through.get()
+            );
             if rects.is_empty() {
                 (api.gdk_surface_set_opaque_region)(surface, std::ptr::null_mut());
             } else {
