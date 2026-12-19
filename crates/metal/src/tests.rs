@@ -6579,26 +6579,22 @@ fn a_saved_pipeline_cache_is_taken_back_by_the_driver() {
 #[test]
 fn a_drawn_render_variant_is_compiled_by_the_next_pipeline_state() {
     isolate_metal_fixture!();
-    let Some(device) = gpu_device() else {
+    // A draw state which has to stay in the key: fill mode is dynamic only
+    // where extended dynamic state 3 is, which this device is without.
+    let Some(device) = gpu_device_without_dynamic_rendering() else {
         return;
     };
-    let gpu = gpu_of(device).expect("a Vulkan device");
-    if gpu.max_viewports < 3 {
-        return;
-    }
     let render = |device| {
         // SAFETY: a render pipeline this test made.
         unsafe { object::body::<pipeline::RenderPipeline>(resource_draw_pipeline(device)) }
     };
     let key = |state: &pipeline::RenderPipeline| {
-        // An odd viewport count no other test draws with, which no dynamic
-        // state removes from the key.
         state.pipeline_key(&pipeline::RenderVariantKey {
             topology: 3,
-            viewport_count: 3,
+            viewport_count: 1,
             cull_mode: 0,
             winding: 0,
-            fill_mode: 0,
+            fill_mode: 1,
             depth_clip: 0,
             depth: Default::default(),
             resolve_mask: 0,
@@ -6622,6 +6618,37 @@ fn a_drawn_render_variant_is_compiled_by_the_next_pipeline_state() {
             "the drawn variant was compiled ahead"
         );
     }
+}
+
+/// Where the viewport count is dynamic one pipeline serves every count.
+#[test]
+fn viewport_counts_share_one_pipeline() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let gpu = gpu_of(device).expect("a Vulkan device");
+    if !gpu.dynamic_render_state || gpu.max_viewports < 3 {
+        return;
+    }
+    // SAFETY: a render pipeline this test made.
+    let state = unsafe { object::body::<pipeline::RenderPipeline>(resource_draw_pipeline(device)) };
+    let key = |viewport_count| {
+        state.pipeline_key(&pipeline::RenderVariantKey {
+            topology: 3,
+            viewport_count,
+            cull_mode: 0,
+            winding: 0,
+            fill_mode: 0,
+            depth_clip: 0,
+            depth: Default::default(),
+            resolve_mask: 0,
+            depth_resolve: None,
+        })
+    };
+    let one = state.variant(&key(1)).expect("one viewport compiles");
+    let three = state.variant(&key(3)).expect("three viewports compile");
+    assert_eq!(one, three);
 }
 
 /// A threadgroup size dispatched once is compiled by the next pipeline state
