@@ -135,6 +135,15 @@ unsafe extern "C" fn new_layer(class: Id, _sel: Sel) -> Id {
     unsafe { corefoundation::api::CFAutorelease(object as corefoundation::base::CFTypeRef) as Id }
 }
 
+/// A layer's `-displaySyncEnabled`: true for anything that is not a
+/// `CAMetalLayer`, which only ever presents with the display.
+pub fn display_sync_of(layer: Id) -> bool {
+    if layer.is_null() || !is_metal(layer) {
+        return true;
+    }
+    metal_layer_of(layer).display_sync_enabled != 0
+}
+
 /// Record which view holds `layer`, as `-[NSView setLayer:]` decides it.
 ///
 /// # Safety

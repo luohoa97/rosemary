@@ -17,11 +17,16 @@ pub(super) fn choose_format(formats: &[vk::SurfaceFormatKHR]) -> Option<vk::Surf
         .or_else(|| formats.first().copied())
 }
 
-/// Prefer low-latency, tear-free presentation where the surface supports it.
+/// The mode a layer's `displaySyncEnabled` asks for, unless
+/// `ROSEMARY_METAL_PRESENTATION_MODE` names one.
 ///
-/// `FIFO` is required by Vulkan, so it is the safe fallback even if a broken
-/// implementation returns an empty list.
-pub(super) fn choose_present_mode(modes: &[vk::PresentModeKHR]) -> vk::PresentModeKHR {
+/// Synced presentation is `FIFO`, which Vulkan requires. Unsynced prefers
+/// `IMMEDIATE` (what macOS does: tear rather than wait), then `MAILBOX`.
+/// Anything unavailable falls back to `FIFO`.
+pub(super) fn choose_present_mode(
+    modes: &[vk::PresentModeKHR],
+    display_sync: bool,
+) -> vk::PresentModeKHR {
     static USER_PRESENTATION_MODE: LazyLock<Option<vk::PresentModeKHR>> = LazyLock::new(|| {
         match std::env::var("ROSEMARY_METAL_PRESENTATION_MODE").as_deref() {
             Ok("immediate") => Some(vk::PresentModeKHR::IMMEDIATE),
@@ -38,17 +43,22 @@ pub(super) fn choose_present_mode(modes: &[vk::PresentModeKHR]) -> vk::PresentMo
         }
     });
 
-    let default_mode = USER_PRESENTATION_MODE.unwrap_or(vk::PresentModeKHR::MAILBOX);
-    if modes.contains(&default_mode) {
-        default_mode
-    } else {
-        if let Some(requested) = *USER_PRESENTATION_MODE {
-            eprintln!(
-                "rosemary: tried to use user specified presentation mode {requested:?} but the compositor didn't support it. falling back to fifo."
-            );
+    if let Some(requested) = *USER_PRESENTATION_MODE {
+        if modes.contains(&requested) {
+            return requested;
         }
-        vk::PresentModeKHR::FIFO
+        eprintln!(
+            "rosemary: tried to use user specified presentation mode {requested:?} but the compositor didn't support it. falling back to fifo."
+        );
+        return vk::PresentModeKHR::FIFO;
     }
+    if display_sync {
+        return vk::PresentModeKHR::FIFO;
+    }
+    [vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX]
+        .into_iter()
+        .find(|mode| modes.contains(mode))
+        .unwrap_or(vk::PresentModeKHR::FIFO)
 }
 
 /// Match DXVK's Presenter::pickImageCount: IMMEDIATE uses the surface

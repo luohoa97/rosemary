@@ -5114,7 +5114,16 @@ impl Swapchain {
             surface_api.get_physical_device_surface_present_modes(self.gpu.physical, self.surface)
         }
         .map_err(|error| format!("vkGetPhysicalDeviceSurfacePresentModesKHR failed: {error:?}"))?;
-        let present_mode = choose_present_mode(&present_modes);
+        // Read on every build, so a layer that turns sync off later takes
+        // effect at the next resize rather than live.
+        let display_sync =
+            appkit::view::metal_scene(self.window as sdl3::Window).is_none_or(|scene| {
+                scene
+                    .iter()
+                    .filter(|item| item.native_pixels.is_none())
+                    .all(|item| appkit::layer::display_sync_of(item.layer as _))
+            });
+        let present_mode = choose_present_mode(&present_modes, display_sync);
         let alpha = composite_alpha(&capabilities, self.corners.is_some());
 
         // `0xffff_ffff` in either direction is a surface which takes its size
