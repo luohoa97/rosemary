@@ -48,11 +48,11 @@ impl ComputePipeline {
     /// affordable - at load, or on the queue `completionHandler:` creation
     /// runs on - and that is where these belong.
     fn prewarm(&self) {
-        let Some(warm) = super::warm::Warm::get() else {
+        let Some(warm) = super::warm::Warm::<[u32; 3]>::get() else {
             return;
         };
         let limits = &self.gpu.limits;
-        for size in warm.sizes(&self.identity) {
+        for size in warm.variants(&self.identity) {
             let fits = size
                 .iter()
                 .zip(limits.max_compute_work_group_size)
@@ -141,7 +141,7 @@ impl ComputePipeline {
         })
         .map_err(|(_, error)| format!("vkCreateComputePipelines failed with {error:?}"))?[0];
         self.gpu.pipeline_created();
-        if at_encode && let Some(warm) = super::warm::Warm::get() {
+        if at_encode && let Some(warm) = super::warm::Warm::<[u32; 3]>::get() {
             warm.record(&self.identity, size);
         }
         let mut cache = self.variants.lock().expect("compute pipeline cache");
