@@ -150,8 +150,9 @@ struct Keyboard {
     /// Set while a key is being offered to the input method: what it commits
     /// then belongs after that key, not before it.
     committed: RefCell<Option<Vec<String>>>,
-    /// Hardware keycodes held, which is how a repeat is told from a press.
-    held: RefCell<Vec<u32>>,
+    /// Hardware keycodes held with the keyval each came with, which is how a
+    /// repeat is told from a press and what a release on focus loss needs.
+    held: RefCell<Vec<(u32, u32)>>,
     active: Cell<bool>,
     /// How often GTK's callbacks ran, for the trace's one-line summary: a
     /// stage that never fires is told apart from one that fires and loses.
@@ -562,7 +563,11 @@ impl HostWindow {
                 }
             }
             if !now {
-                keyboard.held.borrow_mut().clear();
+                // The game never hears the releases of keys held while the
+                // window loses focus, so each is sent now, as Cordial's Android
+                // window does. Otherwise the key stays down in the game.
+                let held = std::mem::take(&mut *keyboard.held.borrow_mut());
+                keyboard.heard.borrow_mut().extend(keys::release_all(&held));
             }
         }
         now
@@ -760,13 +765,13 @@ impl Keyboard {
         let repeat = {
             let mut held = self.held.borrow_mut();
             match down {
-                true if held.contains(&keycode) => true,
+                true if held.iter().any(|(code, _)| *code == keycode) => true,
                 true => {
-                    held.push(keycode);
+                    held.push((keycode, keyval));
                     false
                 }
                 false => {
-                    held.retain(|held| *held != keycode);
+                    held.retain(|(code, _)| *code != keycode);
                     false
                 }
             }
