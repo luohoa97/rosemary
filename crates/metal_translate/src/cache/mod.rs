@@ -76,6 +76,16 @@ static ERRORS: AtomicU64 = AtomicU64::new(0);
 /// The directory this build's entries live in, for a runtime which keeps
 /// what it derives from them (a driver's compiled pipelines) beside them:
 /// pruned with them, and disabled with them.
+/// An entry point as bytes, for keeping one apart from its library.
+pub fn encode_entry(entry: &EntryArtifact) -> Vec<u8> {
+    codec::encode_entry(entry)
+}
+
+/// The entry point [`encode_entry`] made, or `None` for damage.
+pub fn decode_entry(bytes: &[u8]) -> Option<EntryArtifact> {
+    codec::decode_entry(bytes)
+}
+
 pub fn directory() -> Option<&'static Path> {
     root()
 }

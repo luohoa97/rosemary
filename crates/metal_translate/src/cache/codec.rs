@@ -4,35 +4,7 @@ pub(super) fn encode(key: &[u8; 32], library: &TranslatedLibrary) -> Vec<u8> {
     let mut payload = Vec::new();
     write_u32(&mut payload, library.entries.len() as u32);
     for entry in &library.entries {
-        write_string(&mut payload, &entry.name);
-        payload.push(stage_tag(entry.stage));
-        write_u32(&mut payload, entry.words.len() as u32);
-        for word in &entry.words {
-            write_u32(&mut payload, *word);
-        }
-        write_u32(&mut payload, entry.resources.len() as u32);
-        for resource in &entry.resources {
-            payload.push(stage_tag(resource.stage));
-            payload.push(resource_kind_tag(resource.kind));
-            write_u32(&mut payload, resource.metal_index);
-            write_u32(&mut payload, resource.descriptor_set);
-            write_u32(&mut payload, resource.binding);
-            write_u32(&mut payload, resource.count);
-            payload.push(access_tag(resource.access));
-            payload.push(u8::from(resource.sampled));
-            payload.push(u8::from(resource.texel_buffer));
-            write_inline_sampler(&mut payload, resource.inline_sampler.as_ref());
-        }
-        write_strings(&mut payload, &entry.required.capabilities);
-        write_strings(&mut payload, &entry.required.extensions);
-        for variables in [&entry.vertex_inputs, &entry.varyings] {
-            write_u32(&mut payload, variables.len() as u32);
-            for variable in variables {
-                write_string(&mut payload, &variable.name);
-                write_u32(&mut payload, variable.location);
-                payload.extend_from_slice(&variable.data_type.to_le_bytes());
-            }
-        }
+        write_entry(&mut payload, entry);
     }
     write_function_constants(&mut payload, &library.function_constants);
     write_u32(&mut payload, library.function_reflection.len() as u32);
@@ -85,54 +57,7 @@ pub(super) fn decode(bytes: &[u8], key: &[u8; 32]) -> Option<TranslatedLibrary> 
     let count = reader.u32()? as usize;
     let mut entries = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
-        let name = reader.string()?;
-        let stage = stage_of_tag(reader.u8()?)?;
-        let word_count = reader.u32()? as usize;
-        let mut words = Vec::with_capacity(word_count.min(1 << 16));
-        for _ in 0..word_count {
-            words.push(reader.u32()?);
-        }
-        let resource_count = reader.u32()? as usize;
-        let mut resources = Vec::with_capacity(resource_count.min(1024));
-        for _ in 0..resource_count {
-            resources.push(ResourceBinding {
-                stage: stage_of_tag(reader.u8()?)?,
-                kind: resource_kind_of_tag(reader.u8()?)?,
-                metal_index: reader.u32()?,
-                descriptor_set: reader.u32()?,
-                binding: reader.u32()?,
-                count: reader.u32()?,
-                access: access_of_tag(reader.u8()?)?,
-                sampled: reader.boolean()?,
-                texel_buffer: reader.boolean()?,
-                inline_sampler: read_inline_sampler(&mut reader)?,
-            });
-        }
-        let required = RequiredFeatures {
-            capabilities: reader.strings()?,
-            extensions: reader.strings()?,
-        };
-        let mut lists = [Vec::new(), Vec::new()];
-        for list in &mut lists {
-            let count = reader.u32()? as usize;
-            for _ in 0..count.min(4096) {
-                list.push(StageVariable {
-                    name: reader.string()?,
-                    location: reader.u32()?,
-                    data_type: reader.u64()?,
-                });
-            }
-        }
-        let [vertex_inputs, varyings] = lists;
-        entries.push(EntryArtifact {
-            name,
-            stage,
-            words,
-            resources,
-            required,
-            vertex_inputs,
-            varyings,
-        });
+        entries.push(read_entry(&mut reader)?);
     }
     let function_constants = reader.function_constants()?;
     let count = reader.u32()? as usize;
@@ -171,6 +96,89 @@ pub(super) fn decode(bytes: &[u8], key: &[u8; 32]) -> Option<TranslatedLibrary> 
         function_constants,
         function_reflection,
         rejected,
+    })
+}
+
+fn write_entry(payload: &mut Vec<u8>, entry: &EntryArtifact) {
+    write_string(payload, &entry.name);
+    payload.push(stage_tag(entry.stage));
+    write_u32(payload, entry.words.len() as u32);
+    for word in &entry.words {
+        write_u32(payload, *word);
+    }
+    write_u32(payload, entry.resources.len() as u32);
+    for resource in &entry.resources {
+        payload.push(stage_tag(resource.stage));
+        payload.push(resource_kind_tag(resource.kind));
+        write_u32(payload, resource.metal_index);
+        write_u32(payload, resource.descriptor_set);
+        write_u32(payload, resource.binding);
+        write_u32(payload, resource.count);
+        payload.push(access_tag(resource.access));
+        payload.push(u8::from(resource.sampled));
+        payload.push(u8::from(resource.texel_buffer));
+        write_inline_sampler(payload, resource.inline_sampler.as_ref());
+    }
+    write_strings(payload, &entry.required.capabilities);
+    write_strings(payload, &entry.required.extensions);
+    for variables in [&entry.vertex_inputs, &entry.varyings] {
+        write_u32(payload, variables.len() as u32);
+        for variable in variables {
+            write_string(payload, &variable.name);
+            write_u32(payload, variable.location);
+            payload.extend_from_slice(&variable.data_type.to_le_bytes());
+        }
+    }
+}
+
+fn read_entry(reader: &mut Reader<'_>) -> Option<EntryArtifact> {
+    let name = reader.string()?;
+    let stage = stage_of_tag(reader.u8()?)?;
+    let word_count = reader.u32()? as usize;
+    let mut words = Vec::with_capacity(word_count.min(1 << 16));
+    for _ in 0..word_count {
+        words.push(reader.u32()?);
+    }
+    let resource_count = reader.u32()? as usize;
+    let mut resources = Vec::with_capacity(resource_count.min(1024));
+    for _ in 0..resource_count {
+        resources.push(ResourceBinding {
+            stage: stage_of_tag(reader.u8()?)?,
+            kind: resource_kind_of_tag(reader.u8()?)?,
+            metal_index: reader.u32()?,
+            descriptor_set: reader.u32()?,
+            binding: reader.u32()?,
+            count: reader.u32()?,
+            access: access_of_tag(reader.u8()?)?,
+            sampled: reader.boolean()?,
+            texel_buffer: reader.boolean()?,
+            inline_sampler: read_inline_sampler(reader)?,
+        });
+    }
+    let required = RequiredFeatures {
+        capabilities: reader.strings()?,
+        extensions: reader.strings()?,
+    };
+    let mut lists = [Vec::new(), Vec::new()];
+    for list in &mut lists {
+        let count = reader.u32()? as usize;
+        for _ in 0..count.min(4096) {
+            list.push(StageVariable {
+                name: reader.string()?,
+                location: reader.u32()?,
+                data_type: reader.u64()?,
+            });
+        }
+    }
+    let [vertex_inputs, varyings] = lists;
+    Some(EntryArtifact {
+        name,
+        stage,
+        words,
+        resources,
+        required,
+        vertex_inputs,
+        varyings,
     })
 }
 
@@ -384,4 +392,18 @@ fn read_inline_sampler(reader: &mut Reader<'_>) -> Option<Option<crate::ir::Inli
         lod_min_clamp: reader.u32()?,
         lod_max_clamp: reader.u32()?,
     }))
+}
+
+/// One entry point on its own, for a record which names the shaders of a
+/// pipeline without the library they came from.
+pub(super) fn encode_entry(entry: &EntryArtifact) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    write_entry(&mut bytes, entry);
+    bytes
+}
+
+pub(super) fn decode_entry(bytes: &[u8]) -> Option<EntryArtifact> {
+    let mut reader = Reader::new(bytes);
+    let entry = read_entry(&mut reader)?;
+    reader.at_end().then_some(entry)
 }

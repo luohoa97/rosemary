@@ -375,6 +375,12 @@ pub(crate) struct RenderPipeline {
     variants: Mutex<crate::hash::FastMap<RenderVariantKey, vk::Pipeline>>,
     /// What the prewarm record names this pipeline by.
     identity: super::warm::Identity,
+    /// Compiles started when the state was made, which a draw waits on.
+    ahead: super::ahead::Ahead,
+    /// What the prebuild file names this state by, once it is kept.
+    pub store_id: std::sync::OnceLock<super::prebuild::Id>,
+    /// The topology class declared, which picks the variant compiled first.
+    input_topology: u64,
     /// `ROSEMARY_METAL_PROFILE`: what its draws are totalled under.
     pub profile_label: Option<std::sync::Arc<str>>,
 }
@@ -573,14 +579,29 @@ impl RenderPipeline {
             pass,
             variants: Mutex::new(Default::default()),
             identity,
+            ahead: Default::default(),
+            store_id: Default::default(),
+            input_topology: descriptor.input_topology,
             profile_label: crate::profile::pipeline_label(&[vertex, fragment]),
         };
-        if gpu.dynamic_render_state {
+        Ok(pipeline)
+    }
+
+    /// Start compiling what the first draws will ask for: the one variant a
+    /// device with dynamic draw state nearly always draws, then the variants
+    /// a previous launch drew. Called once the state is made, so the compiles
+    /// can run beside the game's other work.
+    pub fn compile_ahead(&self) {
+        self.ahead.start(|| self.compile_ahead_now());
+    }
+
+    pub(crate) fn compile_ahead_now(&self) {
+        if self.gpu.dynamic_render_state {
             // Metal compiles a pipeline state when it is made, so a game makes
             // them where a compile is affordable. With the draw state dynamic
             // nearly every draw uses this one variant, so compiling it now
             // keeps the compile out of the frame which first draws with it.
-            let topology = match descriptor.input_topology {
+            let topology = match self.input_topology {
                 TOPOLOGY_CLASS_POINT => PRIMITIVE_POINT,
                 TOPOLOGY_CLASS_LINE => PRIMITIVE_LINE,
                 _ => PRIMITIVE_TRIANGLE,
@@ -596,12 +617,11 @@ impl RenderPipeline {
                 resolve_mask: 0,
                 depth_resolve: None,
             };
-            if let Err(reason) = pipeline.compile(&pipeline.pipeline_key(&expected), false) {
+            if let Err(reason) = self.compile(&self.pipeline_key(&expected), false) {
                 gpu::trace(format!("render pipeline creation failed: {reason}"));
             }
         }
-        pipeline.prewarm();
-        Ok(pipeline)
+        self.prewarm();
     }
 
     /// Compile the variants this pipeline was drawn with last launch, so
@@ -612,23 +632,46 @@ impl RenderPipeline {
         let Some(warm) = super::warm::Warm::<RenderVariantKey>::get() else {
             return;
         };
-        for key in warm.variants(&self.identity) {
+        self.compile_recorded(&warm.variants(&self.identity));
+    }
+
+    /// Compile `keys`, which come from a record and so are only hints. The
+    /// number made.
+    pub(crate) fn compile_recorded(&self, keys: &[RenderVariantKey]) -> usize {
+        let mut made = 0;
+        for key in keys {
             // The record holds keys as `pipeline_key` left them, but a record
             // from a device with other dynamic state is still only a hint.
-            let key = self.pipeline_key(&key);
+            let key = self.pipeline_key(key);
             if key.viewport_count > self.gpu.max_viewports {
                 continue;
             }
             match self.compile(&key, false) {
-                Ok(_) => crate::stats::count(crate::stats::Counter::PipelinesPrewarmed),
+                Ok(_) => {
+                    made += 1;
+                    crate::stats::count(crate::stats::Counter::PipelinesPrewarmed);
+                }
                 Err(reason) => gpu::trace(format!("render prewarm failed: {reason}")),
             }
         }
+        made
     }
 
     /// The Vulkan pipeline a draw under `key` uses, compiled now if no draw
     /// has asked for it before.
     pub fn variant(&self, key: &RenderVariantKey) -> Result<vk::Pipeline, String> {
+        let made = self
+            .variants
+            .lock()
+            .expect("render pipeline cache")
+            .get(key)
+            .copied();
+        if let Some(pipeline) = made {
+            return Ok(pipeline);
+        }
+        // The compiles begun at creation may be making this one; waiting for
+        // them is cheaper than a second compile of the same state.
+        self.ahead.wait();
         self.compile(key, true)
     }
 
@@ -684,9 +727,16 @@ impl RenderPipeline {
         }
         let assembly =
             vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology(key.topology));
+        // Where the count is dynamic the pipeline states none, so one pipeline
+        // serves every number of viewports a draw sets.
+        let count = if self.gpu.dynamic_render_state {
+            0
+        } else {
+            key.viewport_count
+        };
         let viewport = vk::PipelineViewportStateCreateInfo::default()
-            .viewport_count(key.viewport_count)
-            .scissor_count(key.viewport_count);
+            .viewport_count(count)
+            .scissor_count(count);
         let raster = vk::PipelineRasterizationStateCreateInfo::default()
             .depth_clamp_enable(key.depth_clip == MTL_DEPTH_CLIP_MODE_CLAMP)
             .polygon_mode(polygon_mode(key.fill_mode))
@@ -723,9 +773,17 @@ impl RenderPipeline {
             })
             .collect::<Vec<_>>();
         let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blends);
+        let (viewport_state, scissor_state) = if self.gpu.dynamic_render_state {
+            (
+                vk::DynamicState::VIEWPORT_WITH_COUNT,
+                vk::DynamicState::SCISSOR_WITH_COUNT,
+            )
+        } else {
+            (vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR)
+        };
         let mut dynamic_states = vec![
-            vk::DynamicState::VIEWPORT,
-            vk::DynamicState::SCISSOR,
+            viewport_state,
+            scissor_state,
             vk::DynamicState::STENCIL_REFERENCE,
             vk::DynamicState::DEPTH_BIAS,
             vk::DynamicState::BLEND_CONSTANTS,
@@ -778,6 +836,11 @@ impl RenderPipeline {
         if at_encode && let Some(warm) = super::warm::Warm::<RenderVariantKey>::get() {
             warm.record(&self.identity, *key);
         }
+        if at_encode
+            && let (Some(store), Some(id)) = (super::prebuild::Store::get(), self.store_id.get())
+        {
+            store.render_variant(id, key);
+        }
         let mut cache = self.variants.lock().expect("render pipeline cache");
         match cache.entry(*key) {
             std::collections::hash_map::Entry::Occupied(made) => {
@@ -826,6 +889,8 @@ impl RenderPipeline {
             shared.cull_mode = 0;
             shared.winding = 0;
             shared.depth = DepthStencilKey::default();
+            // The count is set with the viewports, see `compile`.
+            shared.viewport_count = 1;
         }
         if self.gpu.dynamic_raster.is_some() {
             shared.fill_mode = 0;
@@ -862,6 +927,7 @@ impl RenderPipeline {
     /// Whether the pipeline for `key` is compiled.
     #[cfg(test)]
     pub fn has_variant(&self, key: &RenderVariantKey) -> bool {
+        self.ahead.wait();
         self.variants
             .lock()
             .expect("render pipeline cache")
@@ -871,6 +937,7 @@ impl RenderPipeline {
     /// How many Vulkan pipelines this one has compiled.
     #[cfg(test)]
     pub fn variant_count(&self) -> usize {
+        self.ahead.wait();
         self.variants.lock().expect("render pipeline cache").len()
     }
 
@@ -1003,6 +1070,8 @@ fn vertex_input_rate(
 pub(super) unsafe extern "C" fn render_pipeline_dealloc(receiver: Id, _sel: Sel) {
     // SAFETY: a render pipeline state of this crate's.
     let state = unsafe { object::body::<RenderPipeline>(receiver) };
+    // Compiles started at creation read this state and make its variants.
+    state.ahead.wait();
     if !crate::resource::leaking() {
         let variants = std::mem::take(&mut *state.variants.lock().expect("render pipeline cache"));
         destroy_variants(state.gpu, variants.into_values());

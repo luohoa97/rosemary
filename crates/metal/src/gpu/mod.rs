@@ -1085,6 +1085,11 @@ impl Gpu {
         &self.pipeline_cache.uuid
     }
 
+    /// Whether the pipeline cache began empty, so every pipeline is a compile.
+    pub(crate) fn pipeline_cache_cold(&self) -> bool {
+        self.pipeline_cache.cold
+    }
+
     /// Note that a guest pipeline was made through [`Self::pipeline_cache`].
     pub(crate) fn pipeline_created(&'static self) {
         self.pipeline_cache.created(&self.device);

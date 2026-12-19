@@ -25,7 +25,10 @@ pub(super) fn devices() -> &'static [usize] {
             .enumerate()
             .map(|(ordinal, adapter)| {
                 let gpu = match adapter.gpu() {
-                    Ok(gpu) => Some(gpu),
+                    Ok(gpu) => {
+                        crate::pipeline::prebuild::start(gpu);
+                        Some(gpu)
+                    }
                     Err(reason) => {
                         eprintln!(
                             "rosemary: Metal: {} has no logical device: {reason}",

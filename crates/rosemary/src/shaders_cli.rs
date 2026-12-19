@@ -8,11 +8,13 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage: rosemary shaders <file-or-directory>... [--all-adapters] [--threads N]\n\
        rosemary shaders --probe     list which pipeline extensions each GPU exposes\n\
+       rosemary shaders --prebuild [--threads N]  compile the pipelines a game made before\n\
 Translates every .metallib and shader pack found, for this machine's GPU, into the shader cache.";
 
 pub(crate) fn command(args: impl Iterator<Item = OsString>) -> ExitCode {
     let mut paths = Vec::new();
     let mut all_adapters = false;
+    let mut prebuild_flag = false;
     let mut threads = std::thread::available_parallelism().map_or(1, usize::from);
     let mut args = args;
     while let Some(arg) = args.next() {
@@ -23,6 +25,7 @@ pub(crate) fn command(args: impl Iterator<Item = OsString>) -> ExitCode {
                 None => return usage("--threads takes a number"),
             },
             Some("--probe") => return probe(),
+            Some("--prebuild") => prebuild_flag = true,
             Some("-h" | "--help") => {
                 println!("{USAGE}");
                 return ExitCode::SUCCESS;
@@ -30,6 +33,9 @@ pub(crate) fn command(args: impl Iterator<Item = OsString>) -> ExitCode {
             Some(flag) if flag.starts_with("--") => return usage(&format!("unknown flag {flag}")),
             _ => paths.push(PathBuf::from(arg)),
         }
+    }
+    if prebuild_flag {
+        return prebuild(threads);
     }
     if paths.is_empty() {
         return usage("no path given");
@@ -91,6 +97,27 @@ fn probe() -> ExitCode {
                     println!("  {} {extension}", if present { "yes" } else { "no " });
                 }
             }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("rosemary shaders: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Compile the pipeline states kept from earlier runs into the pipeline cache.
+fn prebuild(threads: usize) -> ExitCode {
+    match metal::bundle_shaders::prebuild(threads) {
+        Ok(report) => {
+            println!(
+                "{} render and {} compute pipeline states, {} variants, {} skipped; {:.1}s",
+                report.render,
+                report.compute,
+                report.variants,
+                report.skipped,
+                report.elapsed.as_secs_f64(),
+            );
             ExitCode::SUCCESS
         }
         Err(error) => {

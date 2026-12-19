@@ -56,6 +56,7 @@ its colours.
 ```sh
 rosemary shaders <app.app or directory>... [--all-adapters] [--threads N]
 rosemary shaders --probe
+rosemary shaders --prebuild [--threads N]
 ```
 
 Translates every `.metallib` and shader pack under the paths to SPIR-V for this machine's GPU and
@@ -67,6 +68,15 @@ function constants are translated again with the program's values when it makes 
 file of Metal source is translated as if passed unchanged to `newLibraryWithSource:` with no macros;
 a program that passes anything else misses the cache and translates at use (INFERRED, not observed). `--probe` lists which pipeline-related Vulkan
 extensions each adapter exposes. Only the files named are read.
+
+Every pipeline state a game makes is also kept whole in `pipeline-states.bin` beside the shader
+cache: its translated shaders and fixed state, nothing the driver produced. `--prebuild` replays that
+file, making each state on `--threads` workers so the driver compiles it into the pipeline cache
+before the game asks. A launch whose pipeline cache started empty (a first run, or a new driver)
+does the same on two background threads. `ROSEMARY_METAL_PREWARM=0` turns the file off along with the
+variant records. The file holds no adapter or driver data, so one made on another GPU replays here;
+a state this device cannot make is skipped. Pipeline states also start their first compiles on
+worker threads, which `ROSEMARY_METAL_ASYNC_PIPELINES=0` turns off.
 
 ## Entering a shell
 
