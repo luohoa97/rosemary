@@ -807,6 +807,17 @@ fn place(host: &mut Host) -> bool {
     {
         sdl3::video::set_window_size(child.sdl, size.0, size.1);
     }
+    // What a resize drag shows as a stale edge: the engine's buffer, as SDL
+    // last reported it, against the canvas this turn asked for.
+    if trace_on()
+        && let Some(engine) = sdl3::video::window_size_in_pixels(child.sdl)
+        && engine != size
+    {
+        trace!(
+            "lag: canvas {}x{} engine buffer {}x{}",
+            size.0, size.1, engine.0, engine.1
+        );
+    }
     commit
 }
 
