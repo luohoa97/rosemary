@@ -1429,24 +1429,20 @@ fn did_close(id: usize) {
     }
 }
 
-const SDL_SCANCODE_ESCAPE: u32 = 41;
-const SDL_KEYCODE_ESCAPE: u32 = 0x1b;
-
-/// How the guest is asked to close the view its own chrome frames.
+/// How a guest that never hears of our dialog closing is asked to close.
 enum GuestClose {
-    None,
-    Escape,
-    /// `-removeFromSuperview` on the web view itself.
-    Remove,
-    /// A click at this offset in points from the view's top left corner,
-    /// where the guest's own close button is expected.
+    /// Press the close button its own chrome draws around the page.
+    Button,
+    /// Click at this offset in points from the view's top left corner,
+    /// where the guest's close button is, for a guest whose button is not
+    /// found.
     Click(f32, f32),
+    None,
 }
 
 fn guest_close_mode() -> GuestClose {
     match std::env::var("ROSEMARY_WEBVIEW_CLOSE").as_deref() {
         Ok("none") => GuestClose::None,
-        Ok("remove") => GuestClose::Remove,
         Ok(spec) if spec.starts_with("click:") => {
             let mut parts = spec["click:".len()..].split(',');
             match (
@@ -1454,55 +1450,84 @@ fn guest_close_mode() -> GuestClose {
                 parts.next().and_then(|v| v.parse().ok()),
             ) {
                 (Some(dx), Some(dy)) => GuestClose::Click(dx, dy),
-                _ => GuestClose::Escape,
+                _ => GuestClose::Button,
             }
         }
-        _ => GuestClose::Escape,
+        _ => GuestClose::Button,
     }
 }
 
-/// The guest draws its own frame (close button, title) around the page and
-/// only drops the view when that frame's close button is used, and it has no
-/// `webViewDidClose:` to hear of ours. Closing our dialog leaves that frame
-/// up around an empty body, so ask the guest for the close its own button
-/// makes, through the input it already reads.
+/// The guest frames the page in a container with a top bar holding a close
+/// button, drawn and wired by the guest, and it drops the view only when that
+/// button is used: it has no `webViewDidClose:` to hear of ours. Closing our
+/// dialog left that frame up around an empty body.
 ///
-/// FIXME (ACCURACY): INFERRED. That Escape, or a click at the configured
-/// offset, reaches the guest's close path is unobserved; what the guest's
-/// button does is not known. `ROSEMARY_WEBVIEW_CLOSE` selects `escape`
-/// (default), `remove`, `click:DX,DY` or `none` so a run can tell which works.
+/// The button is the leftmost `NSButton` in the closest ancestor of the web
+/// view that holds one outside the web view itself.
+fn guest_close_button(object: Id) -> Option<Id> {
+    const DEPTH: usize = 6;
+    let mut ancestor = object;
+    for _ in 0..DEPTH {
+        // SAFETY: a live view and its superviews.
+        ancestor = unsafe { appkit::view::superview_of(ancestor) };
+        if ancestor.is_null() {
+            return None;
+        }
+        let mut buttons = Vec::new();
+        collect_buttons(ancestor, object, 0, &mut buttons);
+        let leftmost = buttons.into_iter().min_by(|a, b| {
+            let x = |v: &Id| appkit::view::rect_in_window(*v).origin.x;
+            x(a).total_cmp(&x(b))
+        });
+        if leftmost.is_some() {
+            return leftmost;
+        }
+    }
+    None
+}
+
+fn collect_buttons(view: Id, skip: Id, depth: usize, found: &mut Vec<Id>) {
+    const DEPTH: usize = 6;
+    if view == skip || depth > DEPTH {
+        return;
+    }
+    if depth > 0 && engine::responds(view, "performClick:") {
+        found.push(view);
+    }
+    // SAFETY: a live view.
+    for child in unsafe { appkit::view::children(view) } {
+        collect_buttons(child, skip, depth + 1, found);
+    }
+}
+
 fn drive_guest_close(object: Id) {
     let mode = guest_close_mode();
     if matches!(mode, GuestClose::None) {
+        return;
+    }
+    if let Some(button) = guest_close_button(object) {
+        // SAFETY: a button that answers `-performClick:`, `void (id, SEL, id)`.
+        unsafe { send!(button, "performClick:", button => Id; ()) };
+        if engine::tracing() {
+            eprintln!("rosemary: webkit: pressed the guest's close button");
+        }
         return;
     }
     // SAFETY: a live view, on the pump thread.
     let Some(frame) = (unsafe { appkit::view::presentation_frame(object) }) else {
         return;
     };
-    let window = sdl3::video::window_id(frame.window);
-    match mode {
-        GuestClose::Remove => {
-            // SAFETY: a live view; `-removeFromSuperview` is `void (id, SEL)`.
-            unsafe { send!(object, "removeFromSuperview"; ()) };
-        }
-        GuestClose::Escape => {
-            use appkit::script::drive;
-            drive::key(window, SDL_SCANCODE_ESCAPE, SDL_KEYCODE_ESCAPE, 0, true);
-            drive::key(window, SDL_SCANCODE_ESCAPE, SDL_KEYCODE_ESCAPE, 0, false);
-        }
-        GuestClose::Click(dx, dy) => {
-            const LEFT: u8 = 1;
-            let density = f64::from(sdl3::video::window_pixel_density(frame.window)).max(1.0);
-            let x = (f64::from(frame.x) / density) as f32 + dx;
-            let y = (f64::from(frame.y) / density) as f32 + dy;
-            appkit::script::drive::button(window, LEFT, true, 1, x, y);
-            appkit::script::drive::button(window, LEFT, false, 1, x, y);
-        }
-        GuestClose::None => {}
+    if let GuestClose::Click(dx, dy) = mode {
+        const LEFT: u8 = 1;
+        let window = sdl3::video::window_id(frame.window);
+        let density = f64::from(sdl3::video::window_pixel_density(frame.window)).max(1.0);
+        let x = (f64::from(frame.x) / density) as f32 + dx;
+        let y = (f64::from(frame.y) / density) as f32 + dy;
+        appkit::script::drive::button(window, LEFT, true, 1, x, y);
+        appkit::script::drive::button(window, LEFT, false, 1, x, y);
     }
     if engine::tracing() {
-        eprintln!("rosemary: webkit: asked the guest to close its view");
+        eprintln!("rosemary: webkit: no close button found for the guest's view");
     }
 }
 
