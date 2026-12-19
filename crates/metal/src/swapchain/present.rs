@@ -20,9 +20,11 @@ pub(super) fn choose_format(formats: &[vk::SurfaceFormatKHR]) -> Option<vk::Surf
 /// The mode a layer's `displaySyncEnabled` asks for, unless
 /// `ROSEMARY_METAL_PRESENTATION_MODE` names one.
 ///
-/// Synced presentation is `FIFO`, which Vulkan requires. Unsynced prefers
-/// `IMMEDIATE` (what macOS does: tear rather than wait), then `MAILBOX`.
-/// Anything unavailable falls back to `FIFO`.
+/// Synced presentation is `FIFO`, which Vulkan requires. Unsynced takes
+/// `IMMEDIATE` where offered (what macOS does: tear rather than wait) and
+/// otherwise `FIFO`: `MAILBOX` is only ever asked for by name, because it
+/// brought back a black L of stale engine viewport after the join resize that
+/// `FIFO` does not show (laptop, 8 of 8 joins).
 pub(super) fn choose_present_mode(
     modes: &[vk::PresentModeKHR],
     display_sync: bool,
@@ -55,10 +57,11 @@ pub(super) fn choose_present_mode(
     if display_sync {
         return vk::PresentModeKHR::FIFO;
     }
-    [vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX]
-        .into_iter()
-        .find(|mode| modes.contains(mode))
-        .unwrap_or(vk::PresentModeKHR::FIFO)
+    if modes.contains(&vk::PresentModeKHR::IMMEDIATE) {
+        vk::PresentModeKHR::IMMEDIATE
+    } else {
+        vk::PresentModeKHR::FIFO
+    }
 }
 
 /// Match DXVK's Presenter::pickImageCount: IMMEDIATE uses the surface
