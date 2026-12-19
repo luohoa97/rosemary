@@ -22,6 +22,13 @@ go to `microlift/rosemary` as a pull request.
 | `nix: vendor GTK 4 and libadwaita for the Cordial host window` | no |
 | `ci: add a Cordial release workflow for the AppImage` | no |
 
+`crates/servicemanagement` is `SMAppService` login items, which is how the
+client's "launch on login" registers its menu bar helper. It keeps the state in
+the guest's home and prints `rosemary-login-item: <enabled|disabled> <id>` on
+stderr; Cordial turns that into an autostart entry that starts Cordial. Without
+Cordial reading the line, the setting reads back correctly and starts nothing.
+It has no Cordial in it and could go upstream.
+
 `crates/cordialhost` and `crates/rosemary/src/host_embed.rs` open GTK 4,
 libadwaita and libwayland-client by soname at run time, so a host without them
 still starts Rosemary normally. The SDL3 and AppKit changes are general: they
