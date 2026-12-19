@@ -666,14 +666,6 @@ unsafe extern "C" fn yes(_receiver: Id, _sel: Sel) -> u8 {
 
 unsafe extern "C" fn ignore_flag(_receiver: Id, _sel: Sel, _value: u8) {}
 
-/// A setter this view has no behaviour behind, taking a bitmask or enum.
-///
-/// Roblox sets the autoplay policy on its chat and in-app pages; with no
-/// method at all the first such page aborted the client on an unrecognised
-/// selector, so the setter must exist. Autoplay is not gated here, and no
-/// getter is offered, so nobody is told a restriction is in force.
-unsafe extern "C" fn ignore_word(_receiver: Id, _sel: Sel, _value: usize) {}
-
 pub fn install() {
     let configuration = configuration_class();
     crate::methods!(configuration, {
