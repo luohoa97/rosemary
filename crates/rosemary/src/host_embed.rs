@@ -38,8 +38,8 @@ use std::thread::ThreadId;
 
 use appkit::embed::CommandChord;
 use cordialhost::{
-    Close, HostId, HostWindow, Input, Layout, QuitMode, Rect, Registry, Sizing, Slot, Subsurface,
-    layout, window_title,
+    Close, HostId, HostWindow, Input, Layout, QuitMode, Rect, Regions, Registry, Sizing, Slot,
+    Subsurface, layout, regions_due, window_title,
 };
 
 /// What selects this host. The one accepted value names Cordial's.
@@ -66,7 +66,7 @@ struct Child {
     /// Whether SDL has taken the size.
     sizing: Sizing,
     /// What the opaque and input regions were last made for.
-    regions: Option<(Rect, bool)>,
+    regions: Option<Regions>,
     /// Whether the window has been told it has the keyboard. A window made
     /// by a remake starts without, and is told on the next turn.
     focused: bool,
@@ -792,21 +792,36 @@ fn place(host: &mut Host) -> bool {
     child.overscan = chosen.overscan;
     child.behind_header = chosen.see_through;
     // The regions follow the canvas and whether a dialog is up, which does
-    // not move the canvas. Sent when either differs, and committed with it.
-    // The canvas and not the taller surface: the hidden row is behind the
-    // header bar, whose input is the host's.
+    // not move the canvas, and are written again behind GTK while the canvas
+    // is below the window (`cordialhost::regions_due`). The input region goes
+    // on the wire as well as to GDK, and is committed with the stacking
+    // `stack` sets this same turn. The canvas and not the taller surface: the
+    // hidden row is behind the header bar, whose input is the host's.
     // A toplevel pointer lock (KWin, Hyprland) activates only inside the
     // surface's input region, so it keeps the canvas in it as Cordial's
     // Android window does; the game's subsurface still takes its own clicks.
     let claims = cordialhost::pointer::claims_whole_window(DIALOG_UP.get());
-    let regions = (canvas, claims);
-    if child.regions != Some(regions) {
-        trace!(
-            "regions refresh: canvas {canvas:?} dialog_up={} (was {:?})",
-            regions.1, child.regions
-        );
+    let regions = Regions {
+        canvas,
+        dialog_up: claims,
+        below: DIALOG_UP.get() || child.behind_header,
+        frame: host.window.frame_counter(),
+    };
+    if regions_due(child.regions, regions) {
+        let what = |r: Regions| (r.canvas, r.dialog_up, r.below);
+        if child.regions.map(what) != Some(what(regions)) {
+            trace!(
+                "regions refresh: canvas {canvas:?} dialog_up={} below={} (was {:?})",
+                regions.dialog_up, regions.below, child.regions
+            );
+        }
         child.regions = Some(regions);
-        host.window.refresh_regions(regions.0, regions.1);
+        let rects = host.window.refresh_regions(canvas, regions.dialog_up);
+        if let (Some(rects), Some(parent)) = (rects, host.window.wl_surface()) {
+            // SAFETY: the host window's own surface, which the child is a
+            // subsurface of.
+            unsafe { child.subsurface.set_parent_input_region(parent, &rects) };
+        }
         commit = true;
     }
     // Not only on a change: SDL is asked again until it reports the size.
