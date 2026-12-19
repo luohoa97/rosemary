@@ -1436,6 +1436,8 @@ const SDL_KEYCODE_ESCAPE: u32 = 0x1b;
 enum GuestClose {
     None,
     Escape,
+    /// `-removeFromSuperview` on the web view itself.
+    Remove,
     /// A click at this offset in points from the view's top left corner,
     /// where the guest's own close button is expected.
     Click(f32, f32),
@@ -1444,6 +1446,7 @@ enum GuestClose {
 fn guest_close_mode() -> GuestClose {
     match std::env::var("ROSEMARY_WEBVIEW_CLOSE").as_deref() {
         Ok("none") => GuestClose::None,
+        Ok("remove") => GuestClose::Remove,
         Ok(spec) if spec.starts_with("click:") => {
             let mut parts = spec["click:".len()..].split(',');
             match (
@@ -1467,7 +1470,7 @@ fn guest_close_mode() -> GuestClose {
 /// FIXME (ACCURACY): INFERRED. That Escape, or a click at the configured
 /// offset, reaches the guest's close path is unobserved; what the guest's
 /// button does is not known. `ROSEMARY_WEBVIEW_CLOSE` selects `escape`
-/// (default), `click:DX,DY` or `none` so a run can tell which works.
+/// (default), `remove`, `click:DX,DY` or `none` so a run can tell which works.
 fn drive_guest_close(object: Id) {
     let mode = guest_close_mode();
     if matches!(mode, GuestClose::None) {
@@ -1479,6 +1482,10 @@ fn drive_guest_close(object: Id) {
     };
     let window = sdl3::video::window_id(frame.window);
     match mode {
+        GuestClose::Remove => {
+            // SAFETY: a live view; `-removeFromSuperview` is `void (id, SEL)`.
+            unsafe { send!(object, "removeFromSuperview"; ()) };
+        }
         GuestClose::Escape => {
             use appkit::script::drive;
             drive::key(window, SDL_SCANCODE_ESCAPE, SDL_KEYCODE_ESCAPE, 0, true);

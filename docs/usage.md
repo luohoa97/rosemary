@@ -104,7 +104,7 @@ ROSEMARY_DESKTOP=1600x900 rosemary desktop --foreground
 | `ROSEMARY_GUI` | `0` | (macOS only) Turn on the built in GUI and its hotkeys. See the GUI section. `ROSEMARY_GUI_OPEN=1` also shows it from the first frame. |
 | `ROSEMARY_WHEEL_SCALE` | `2.0` | Multiplies the line count of each notch of a stepped mouse wheel. Touchpad scrolling is never scaled. |
 | `ROSEMARY_TRACE_EVENT` | unset | Print appkit's input events, including the raw wheel values SDL gave and the `NSEvent` scroll fields the guest is handed. |
-| `ROSEMARY_WEBVIEW_CLOSE` | `escape` | How Rosemary asks the guest to close a web view whose dialog the user closed, when the guest has no `webViewDidClose:`: `escape` presses Escape, `click:DX,DY` clicks that many points from the view's top left, `none` does nothing. Experimental: unverified against the real guest. |
+| `ROSEMARY_WEBVIEW_CLOSE` | `escape` | How Rosemary asks the guest to close a web view whose dialog the user closed, when the guest has no `webViewDidClose:`: `escape` presses Escape, `remove` removes the view from its superview, `click:DX,DY` clicks that many points from the view's top left, `none` does nothing. Experimental: unverified against the real guest. |
 | `ROSEMARY_FPS` | unset | (macOS only) Print the guest's frame rate every this many seconds. Unlike `ROSEMARY_PROFILE`, it never suspends a thread, so it also works under `rosemary-hv`. |
 | `ROSEMARY_HV_16K_PAGES` | `0` | (`rosemary-hv`) Use a 16 KiB translation granule. The default is 4 KiB. |
 | `ROSEMARY_HV_BACKTRACE` | unset | (`rosemary-hv`) Print the guest frame chain each time it makes the named BSD syscall or Mach trap. |
