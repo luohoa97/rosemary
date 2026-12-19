@@ -715,6 +715,12 @@ fn resize_worker(window: usize, entry: Arc<WindowSwapchain>) {
         match rebuilt {
             Ok(()) => {
                 state.pending_rebuild = None;
+                if sdl3::trace_host() {
+                    eprintln!(
+                        "rosemary: host: swapchain rebuilt {}x{}",
+                        extent.width, extent.height
+                    );
+                }
                 let dirty = uses_layer_compositor(state.present_mode) && state.composite_dirty;
                 drop(state);
                 drop(presenting);
@@ -1589,6 +1595,12 @@ fn present_impl(
     // to the window-local worker, including a previously retired swapchain.
     // No new layer is registered before recreation completes.
     if swapchain.pending_rebuild.is_some() || swapchain.retired || swapchain.requested != extent {
+        if sdl3::trace_host() && swapchain.pending_rebuild != Some(extent) {
+            eprintln!(
+                "rosemary: host: swapchain wanted {}x{}",
+                extent.width, extent.height
+            );
+        }
         swapchain.pending_rebuild = Some(extent);
         ensure_resize_worker(window, &window_swapchain);
         wake_resize_worker(&window_swapchain);

@@ -141,6 +141,19 @@ pub fn opaque_bounds(window: (i32, i32), transform: (f64, f64)) -> Option<Rect> 
     })
 }
 
+/// `bounds` held inside what the surface can hold, its shadow margin kept on
+/// the far side as on the near. A compositor may give the window less than the
+/// widget's minimum (a drag to 600 px under a 623 px minimum), and an opaque
+/// region reaching past the real window claims the shadow beside it, which
+/// shows as a black block. Too small an answer only costs some blending.
+pub fn within_surface(bounds: Rect, surface: (i32, i32)) -> Rect {
+    Rect {
+        width: bounds.width.min(surface.0 - 2 * bounds.x).max(0),
+        height: bounds.height.min(surface.1 - 2 * bounds.y).max(0),
+        ..bounds
+    }
+}
+
 /// `bounds` with its rounded corners left out, as two overlapping bands. One
 /// rectangle over a rounded window paints the corners black: GTK draws
 /// nothing there and the compositor, told not to blend, shows the transparent
@@ -248,6 +261,9 @@ pub struct Regions {
     pub below: bool,
     /// GTK's frame counter for the window when they were written.
     pub frame: i64,
+    /// The surface and window widget sizes, which change with the canvas
+    /// unmoved when a drag goes below the widget's minimum width.
+    pub sizes: ((i32, i32), (i32, i32)),
 }
 
 /// Whether the regions want writing again, given what they were last written
@@ -271,6 +287,7 @@ pub fn regions_due(last: Option<Regions>, now: Regions) -> bool {
     last.canvas != now.canvas
         || last.dialog_up != now.dialog_up
         || last.below != now.below
+        || last.sizes != now.sizes
         || (now.below && last.frame != now.frame)
 }
 
@@ -378,6 +395,16 @@ mod tests {
         assert_eq!(Rect::from_bounds((0.0, 0.0, 0.0, 720.0), (0.0, 0.0)), None);
         assert_eq!(Rect::from_bounds((0.0, 0.0, 1280.0, 0.2), (0.0, 0.0)), None);
         assert_eq!(Rect::from_bounds((0.0, 0.0, -5.0, 10.0), (0.0, 0.0)), None);
+    }
+
+    #[test]
+    fn an_opaque_window_wider_than_its_surface_is_held_inside_it() {
+        let bounds = opaque_bounds((623, 400), (25.0, 25.0)).unwrap();
+        let held = within_surface(bounds, (650, 469));
+        assert_eq!((held.x, held.width), (25, 600));
+        assert_eq!(held.height, 400);
+        let fits = within_surface(opaque_bounds((600, 400), (25.0, 25.0)).unwrap(), (650, 469));
+        assert_eq!(fits.width, 600);
     }
 
     #[test]
@@ -571,6 +598,7 @@ mod tests {
             dialog_up: false,
             below,
             frame,
+            sizes: ((0, 0), (0, 0)),
         };
         assert!(regions_due(None, at(false, 0)));
         // Above the window, a frame alone is no cue.
@@ -594,6 +622,12 @@ mod tests {
             ..at(false, 10)
         };
         assert!(regions_due(Some(at(false, 10)), dialog));
+        // A narrower window with the canvas unmoved is one too.
+        let narrower = Regions {
+            sizes: ((630, 700), (623, 650)),
+            ..at(false, 10)
+        };
+        assert!(regions_due(Some(at(false, 10)), narrower));
     }
 
     #[test]

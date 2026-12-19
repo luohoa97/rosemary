@@ -32,30 +32,32 @@ const COMPOSITOR_VERSION: u32 = 1;
 type Marshal = unsafe extern "C" fn(Ptr, u32, *const c_void, u32, u32, ...) -> Ptr;
 
 #[allow(non_snake_case)]
-struct Client {
-    wl_proxy_marshal_flags: Marshal,
-    wl_proxy_add_listener: unsafe extern "C" fn(Ptr, *const c_void, Ptr) -> c_int,
-    wl_proxy_get_version: unsafe extern "C" fn(Ptr) -> u32,
-    wl_proxy_create_wrapper: unsafe extern "C" fn(Ptr) -> Ptr,
-    wl_proxy_wrapper_destroy: unsafe extern "C" fn(Ptr),
-    wl_proxy_set_queue: unsafe extern "C" fn(Ptr, Ptr),
-    wl_proxy_destroy: unsafe extern "C" fn(Ptr),
-    wl_display_create_queue: unsafe extern "C" fn(Ptr) -> Ptr,
-    wl_display_roundtrip_queue: unsafe extern "C" fn(Ptr, Ptr) -> c_int,
-    wl_display_flush: unsafe extern "C" fn(Ptr) -> c_int,
-    wl_event_queue_destroy: unsafe extern "C" fn(Ptr),
-    wl_registry_interface: Ptr,
-    wl_subcompositor_interface: Ptr,
-    wl_subsurface_interface: Ptr,
-    wl_compositor_interface: Ptr,
-    wl_region_interface: Ptr,
+pub(crate) struct Client {
+    pub(crate) wl_proxy_marshal_flags: Marshal,
+    pub(crate) wl_proxy_add_listener: unsafe extern "C" fn(Ptr, *const c_void, Ptr) -> c_int,
+    pub(crate) wl_proxy_get_version: unsafe extern "C" fn(Ptr) -> u32,
+    pub(crate) wl_proxy_create_wrapper: unsafe extern "C" fn(Ptr) -> Ptr,
+    pub(crate) wl_proxy_wrapper_destroy: unsafe extern "C" fn(Ptr),
+    pub(crate) wl_proxy_set_queue: unsafe extern "C" fn(Ptr, Ptr),
+    pub(crate) wl_proxy_destroy: unsafe extern "C" fn(Ptr),
+    pub(crate) wl_display_create_queue: unsafe extern "C" fn(Ptr) -> Ptr,
+    pub(crate) wl_display_roundtrip_queue: unsafe extern "C" fn(Ptr, Ptr) -> c_int,
+    pub(crate) wl_display_flush: unsafe extern "C" fn(Ptr) -> c_int,
+    pub(crate) wl_event_queue_destroy: unsafe extern "C" fn(Ptr),
+    pub(crate) wl_registry_interface: Ptr,
+    pub(crate) wl_subcompositor_interface: Ptr,
+    pub(crate) wl_subsurface_interface: Ptr,
+    pub(crate) wl_compositor_interface: Ptr,
+    pub(crate) wl_region_interface: Ptr,
+    pub(crate) wl_surface_interface: Ptr,
+    pub(crate) wl_buffer_interface: Ptr,
 }
 
 // SAFETY: function pointers and the addresses of libwayland's own statics.
 unsafe impl Send for Client {}
 unsafe impl Sync for Client {}
 
-fn client() -> Result<&'static Client, &'static str> {
+pub(crate) fn client() -> Result<&'static Client, &'static str> {
     static CLIENT: OnceLock<Result<Client, &'static str>> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
@@ -94,6 +96,8 @@ fn client() -> Result<&'static Client, &'static str> {
                 wl_subsurface_interface: symbol!(wl_subsurface_interface),
                 wl_compositor_interface: symbol!(wl_compositor_interface),
                 wl_region_interface: symbol!(wl_region_interface),
+                wl_surface_interface: symbol!(wl_surface_interface),
+                wl_buffer_interface: symbol!(wl_buffer_interface),
             })
         })
         .as_ref()
@@ -101,7 +105,7 @@ fn client() -> Result<&'static Client, &'static str> {
 }
 
 /// `name`, which must end in a NUL, as the `CStr` `dlsym` wants.
-fn cstr(name: &'static str) -> &'static CStr {
+pub(crate) fn cstr(name: &'static str) -> &'static CStr {
     CStr::from_bytes_with_nul(name.as_bytes()).expect("a NUL-terminated name")
 }
 

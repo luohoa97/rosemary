@@ -107,6 +107,8 @@ api! {
     gtk_widget_queue_draw: fn(Ptr);
     gtk_widget_compute_bounds: fn(Ptr, Ptr, *mut GrapheneRect) -> c_int;
     gtk_widget_get_width: fn(Ptr) -> c_int;
+    gtk_widget_get_style_context: fn(Ptr) -> Ptr;
+    gtk_style_context_lookup_color: fn(Ptr, *const c_char, *mut GdkRgba) -> c_int;
     gtk_widget_set_size_request: fn(Ptr, c_int, c_int);
     gtk_widget_set_can_target: fn(Ptr, c_int);
     gtk_widget_set_visible: fn(Ptr, c_int);
@@ -139,6 +141,15 @@ api! {
     adw_toolbar_view_set_content: fn(Ptr, Ptr);
     adw_toolbar_view_set_reveal_top_bars: fn(Ptr, c_int);
     adw_header_bar_new: fn() -> Ptr;
+}
+
+/// `GdkRGBA`.
+#[repr(C)]
+pub struct GdkRgba {
+    pub red: f32,
+    pub green: f32,
+    pub blue: f32,
+    pub alpha: f32,
 }
 
 /// The libraries' entry points, or why there are none.

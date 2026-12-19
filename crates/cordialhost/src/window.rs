@@ -59,12 +59,20 @@ const PUMP_ITERATIONS: u32 = 32;
 /// shows the window's, is given the window's colour back so that it stays
 /// opaque over the row it hides. `@window_bg_color` and not `var()`, which a
 /// GTK before 4.16 drops as a parse error, leaving the header bar clear.
+/// While the surface reaches up behind the header bar it is stacked under the
+/// window and a rounded top corner shows it through as a black nub, which a
+/// subsurface cannot be clipped to avoid: the top corners are square then and
+/// the bottom ones stay rounded.
 const BASE_SHEET: &str = ".cordial-engine-host drawingarea { background-color: transparent; } \
      .cordial-engine-host .cordial-visibility-anchor { background-color: #000000; \
      min-height: 1px; } \
      window.cordial-engine-host.cordial-see-through, \
      .cordial-engine-host.cordial-see-through toolbarview { background-color: transparent; } \
-     .cordial-engine-host.cordial-see-through headerbar { background-color: @window_bg_color; }";
+     .cordial-engine-host.cordial-see-through headerbar { background-color: @window_bg_color; } \
+     window.cordial-engine-host.cordial-see-through.csd, \
+     window.cordial-engine-host.cordial-see-through.csd > *, \
+     .cordial-engine-host.cordial-see-through headerbar { border-top-left-radius: 0; \
+     border-top-right-radius: 0; }";
 
 /// The class [`HostWindow::set_see_through`] puts on the window.
 const SEE_THROUGH_CLASS: &std::ffi::CStr = c"cordial-see-through";
@@ -251,7 +259,9 @@ impl HostWindow {
             // Clamped to the smallest monitor, as Cordial's Android window is:
             // the compositor picks the output after the window exists.
             let (width, height) = match smallest_monitor(api) {
-                Some(monitor) => cordial_window_policy::fit_within((width, height + chrome), monitor),
+                Some(monitor) => {
+                    cordial_window_policy::fit_within((width, height + chrome), monitor)
+                }
                 None => (width, height + chrome),
             };
             (api.gtk_window_set_default_size)(window, width, height);
@@ -408,6 +418,57 @@ impl HostWindow {
         Rect::from_bounds((bounds.x, bounds.y, bounds.width, bounds.height), (dx, dy))
     }
 
+    /// The stock window background, light or dark as the theme is, as 32-bit
+    /// channels for a single-pixel buffer. `None` when the theme names none.
+    pub fn window_background(&self) -> Option<[u32; 3]> {
+        let mut colour = crate::gtk::GdkRgba {
+            red: 0.0,
+            green: 0.0,
+            blue: 0.0,
+            alpha: 0.0,
+        };
+        // SAFETY: a live widget, a NUL-terminated name and a colour to fill.
+        let found = unsafe {
+            let context = (self.api.gtk_widget_get_style_context)(self.window);
+            (self.api.gtk_style_context_lookup_color)(
+                context,
+                c"window_bg_color".as_ptr(),
+                &mut colour,
+            )
+        };
+        let channel = |v: f32| (v.clamp(0.0, 1.0) as f64 * u32::MAX as f64) as u32;
+        (found != 0).then(|| {
+            [
+                channel(colour.red),
+                channel(colour.green),
+                channel(colour.blue),
+            ]
+        })
+    }
+
+    /// The sizes the regions are made from: the surface and the window widget.
+    /// Either can change with the canvas unmoved (a drag below the widget's
+    /// minimum width), which left the opaque region sized for a wider window
+    /// and claimed the shadow beside it. Zero before the window is realised.
+    pub fn region_sizes(&self) -> ((i32, i32), (i32, i32)) {
+        let Some(surface) = self.surface() else {
+            return ((0, 0), (0, 0));
+        };
+        // SAFETY: a live surface and toplevel.
+        unsafe {
+            (
+                (
+                    (self.api.gdk_surface_get_width)(surface),
+                    (self.api.gdk_surface_get_height)(surface),
+                ),
+                (
+                    (self.api.gtk_widget_get_width)(self.window),
+                    (self.api.gtk_widget_get_height)(self.window),
+                ),
+            )
+        }
+    }
+
     /// Tell the compositor which parts of the surface take input as the host's
     /// and which it may treat as opaque. Called with every placement, since
     /// both follow the canvas, the window size and whether a dialog is up.
@@ -436,8 +497,7 @@ impl HostWindow {
             trace!(
                 "regions: surface {}x{} canvas {canvas:?} dialog_up={dialog_up} \
                  input rects {rects:?}",
-                size.0,
-                size.1
+                size.0, size.1
             );
             let input = self.region(&rects);
             (api.gdk_surface_set_input_region)(surface, input);
@@ -451,10 +511,21 @@ impl HostWindow {
                 (api.gtk_widget_get_height)(self.window),
             );
             // Nothing opaque is claimed for a window with no size yet, and a
-            // null region says so.
-            let rects = geometry::opaque_bounds(window, (dx, dy))
-                .map(|bounds| geometry::corner_safe_rects(bounds, geometry::WINDOW_CORNER_RADIUS))
-                .unwrap_or_default();
+            // null region says so. Nor while the window is see-through, as
+            // GTK does not: GDK sends the last region again with each
+            // configure, so on a shrinking drag the compositor was given one
+            // sized for the previous, wider window, and its overhang over the
+            // shadow showed as a black strip. Blending is all that is lost.
+            let rects = if self.see_through.get() {
+                Vec::new()
+            } else {
+                geometry::opaque_bounds(window, (dx, dy))
+                    .map(|bounds| geometry::within_surface(bounds, size))
+                    .map(|bounds| {
+                        geometry::corner_safe_rects(bounds, geometry::WINDOW_CORNER_RADIUS)
+                    })
+                    .unwrap_or_default()
+            };
             trace!("regions: opaque rects {rects:?} (canvas hole {canvas:?})");
             if rects.is_empty() {
                 (api.gdk_surface_set_opaque_region)(surface, std::ptr::null_mut());
@@ -576,7 +647,10 @@ impl HostWindow {
             )
         };
         if keyboard.active.replace(now) != now {
-            trace!("is_active -> {now} (input method focus {})", if now { "in" } else { "out" });
+            trace!(
+                "is_active -> {now} (input method focus {})",
+                if now { "in" } else { "out" }
+            );
             // SAFETY: a live context.
             unsafe {
                 match now {
@@ -705,10 +779,7 @@ impl HostWindow {
             // queues a redraw from idle, once the change has been handled;
             // so does this. The window is held until the idle runs, so a
             // window closed in between is not drawn after it is freed.
-            (self.api.g_idle_add)(
-                redraw_once as Ptr,
-                (self.api.g_object_ref)(self.window),
-            );
+            (self.api.g_idle_add)(redraw_once as Ptr, (self.api.g_object_ref)(self.window));
         };
     }
 }
@@ -813,7 +884,9 @@ impl Keyboard {
         };
         let mut heard = self.heard.borrow_mut();
         if taken && down && texts.is_empty() {
-            trace!("key keycode={keycode} swallowed: the input method took it and committed nothing");
+            trace!(
+                "key keycode={keycode} swallowed: the input method took it and committed nothing"
+            );
         }
         if !(taken && down && texts.is_empty()) {
             heard.push(Input::Key {
@@ -846,7 +919,9 @@ unsafe extern "C" fn key_pressed(
         // quitting. F11 is Cordial's fullscreen toggle on every runtime. Both
         // are kept from the game, press and release, and the host acts.
         match cordial_window_policy::host_chord(keyval, state) {
-            Some(cordial_window_policy::HostChord::Quit) if crate::QuitMode::current() == crate::QuitMode::Host => {
+            Some(cordial_window_policy::HostChord::Quit)
+                if crate::QuitMode::current() == crate::QuitMode::Host =>
+            {
                 trace!("key keyval={keyval:#x} state={state:#x} kept from the game: ctrl+q quits");
                 keyboard.swallowed.set(Some(keycode));
                 QUIT_REQUESTED.store(true, Ordering::Release);
@@ -900,7 +975,11 @@ unsafe extern "C" fn commit(_context: Ptr, text: *const c_char, data: Ptr) {
     keyboard.commits.set(keyboard.commits.get() + 1);
     trace!(
         "commit {text:?} ({})",
-        if keyboard.committed.borrow().is_some() { "for a key" } else { "unprompted" }
+        if keyboard.committed.borrow().is_some() {
+            "for a key"
+        } else {
+            "unprompted"
+        }
     );
     match keyboard.committed.borrow_mut().as_mut() {
         Some(texts) => texts.push(text),
