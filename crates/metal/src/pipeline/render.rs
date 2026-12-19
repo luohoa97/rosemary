@@ -22,6 +22,88 @@ pub(crate) struct RenderVariantKey {
     pub depth_resolve: Option<DepthResolve>,
 }
 
+impl super::warm::Variant for RenderVariantKey {
+    const MAGIC: &'static [u8; 8] = b"RMRWARM1";
+    const FILE: &'static str = "render-variants.bin";
+    const SIZE: usize = 8 * 5 + 4 + 8 + 2 + 8 * 12 + 4 + 1 + 3 * 4;
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.viewport_count.to_le_bytes());
+        for word in [
+            self.topology,
+            self.cull_mode,
+            self.winding,
+            self.fill_mode,
+            self.depth_clip,
+            self.depth.compare,
+        ] {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        out.extend_from_slice(&[u8::from(self.depth.write), u8::from(self.depth.stencil)]);
+        for word in self.depth.front.iter().chain(&self.depth.back) {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        out.extend_from_slice(&self.resolve_mask.to_le_bytes());
+        let resolve = self.depth_resolve.unwrap_or(DepthResolve {
+            format: vk::Format::UNDEFINED,
+            depth_mode: vk::ResolveModeFlags::empty(),
+            stencil_mode: vk::ResolveModeFlags::empty(),
+        });
+        out.push(u8::from(self.depth_resolve.is_some()));
+        out.extend_from_slice(&resolve.format.as_raw().to_le_bytes());
+        out.extend_from_slice(&resolve.depth_mode.as_raw().to_le_bytes());
+        out.extend_from_slice(&resolve.stencil_mode.as_raw().to_le_bytes());
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != Self::SIZE {
+            return None;
+        }
+        let mut at = 0;
+        let mut take = |length: usize| {
+            let part = &bytes[at..at + length];
+            at += length;
+            part
+        };
+        let u32_of = |part: &[u8]| u32::from_le_bytes(part.try_into().expect("four bytes"));
+        let u64_of = |part: &[u8]| u64::from_le_bytes(part.try_into().expect("eight bytes"));
+        let viewport_count = u32_of(take(4));
+        let [topology, cull_mode, winding, fill_mode, depth_clip, compare] =
+            std::array::from_fn(|_| u64_of(take(8)));
+        let flags = take(2);
+        let (write, stencil) = (flags[0] != 0, flags[1] != 0);
+        let front = std::array::from_fn(|_| u64_of(take(8)));
+        let back = std::array::from_fn(|_| u64_of(take(8)));
+        let resolve_mask = u32_of(take(4));
+        let has_resolve = take(1)[0] != 0;
+        let format = vk::Format::from_raw(u32_of(take(4)) as i32);
+        let depth_mode = vk::ResolveModeFlags::from_raw(u32_of(take(4)));
+        let stencil_mode = vk::ResolveModeFlags::from_raw(u32_of(take(4)));
+        // Zero viewports is never drawn with; one here is damage.
+        (viewport_count != 0).then_some(Self {
+            topology,
+            viewport_count,
+            cull_mode,
+            winding,
+            fill_mode,
+            depth_clip,
+            depth: DepthStencilKey {
+                compare,
+                write,
+                stencil,
+                front,
+                back,
+            },
+            resolve_mask,
+            depth_resolve: has_resolve.then_some(DepthResolve {
+                format,
+                depth_mode,
+                stencil_mode,
+            }),
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub(crate) struct DepthStencilKey {
     pub compare: u64,
@@ -291,6 +373,8 @@ pub(crate) struct RenderPipeline {
     /// `variant` adds those from the key and asks the cache for the pass.
     pass: RenderPassKey,
     variants: Mutex<crate::hash::FastMap<RenderVariantKey, vk::Pipeline>>,
+    /// What the prewarm record names this pipeline by.
+    identity: super::warm::Identity,
     /// `ROSEMARY_METAL_PROFILE`: what its draws are totalled under.
     pub profile_label: Option<std::sync::Arc<str>>,
 }
@@ -440,6 +524,21 @@ impl RenderPipeline {
             gpu.render_pass(&pass)?;
         }
 
+        let identity = super::warm::render_identity(
+            [
+                (&vertex.name, &vertex.words),
+                (&fragment.name, fragment_words),
+            ],
+            &fixed_state(
+                &bindings,
+                &attributes,
+                &divisors,
+                &colors,
+                descriptor,
+                &pass,
+            ),
+            gpu.driver_uuid(),
+        );
         let mut resources = vertex.resources.clone();
         resources.extend(fragment.resources.iter().cloned());
         let inline_samplers = inline_samplers(gpu, &resources);
@@ -473,6 +572,7 @@ impl RenderPipeline {
             rasterization: descriptor.rasterization,
             pass,
             variants: Mutex::new(Default::default()),
+            identity,
             profile_label: crate::profile::pipeline_label(&[vertex, fragment]),
         };
         if gpu.dynamic_render_state {
@@ -500,7 +600,30 @@ impl RenderPipeline {
                 gpu::trace(format!("render pipeline creation failed: {reason}"));
             }
         }
+        pipeline.prewarm();
         Ok(pipeline)
+    }
+
+    /// Compile the variants this pipeline was drawn with last launch, so
+    /// those draws find theirs made. Metal compiles a pipeline state when it
+    /// is made, so a game makes them where a compile is affordable, and that
+    /// is where these belong rather than in the frame that first draws.
+    fn prewarm(&self) {
+        let Some(warm) = super::warm::Warm::<RenderVariantKey>::get() else {
+            return;
+        };
+        for key in warm.variants(&self.identity) {
+            // The record holds keys as `pipeline_key` left them, but a record
+            // from a device with other dynamic state is still only a hint.
+            let key = self.pipeline_key(&key);
+            if key.viewport_count > self.gpu.max_viewports {
+                continue;
+            }
+            match self.compile(&key, false) {
+                Ok(_) => crate::stats::count(crate::stats::Counter::PipelinesPrewarmed),
+                Err(reason) => gpu::trace(format!("render prewarm failed: {reason}")),
+            }
+        }
     }
 
     /// The Vulkan pipeline a draw under `key` uses, compiled now if no draw
@@ -652,6 +775,9 @@ impl RenderPipeline {
         })
         .map_err(|(_, error)| format!("vkCreateGraphicsPipelines failed with {error:?}"))?[0];
         self.gpu.pipeline_created();
+        if at_encode && let Some(warm) = super::warm::Warm::<RenderVariantKey>::get() {
+            warm.record(&self.identity, *key);
+        }
         let mut cache = self.variants.lock().expect("render pipeline cache");
         match cache.entry(*key) {
             std::collections::hash_map::Entry::Occupied(made) => {
@@ -733,6 +859,15 @@ impl RenderPipeline {
         }
     }
 
+    /// Whether the pipeline for `key` is compiled.
+    #[cfg(test)]
+    pub fn has_variant(&self, key: &RenderVariantKey) -> bool {
+        self.variants
+            .lock()
+            .expect("render pipeline cache")
+            .contains_key(key)
+    }
+
     /// How many Vulkan pipelines this one has compiled.
     #[cfg(test)]
     pub fn variant_count(&self) -> usize {
@@ -747,6 +882,58 @@ impl RenderPipeline {
 /// The Vulkan stride of a vertex buffer. Metal ignores the stride of constant
 /// input, which Unity sets anyway; a zero stride makes every vertex read the
 /// first element.
+/// The creation state Vulkan reads which the shaders do not carry, as bytes
+/// for the prewarm identity.
+fn fixed_state(
+    bindings: &[vk::VertexInputBindingDescription],
+    attributes: &[vk::VertexInputAttributeDescription],
+    divisors: &[vk::VertexInputBindingDivisorDescriptionKHR],
+    colors: &[ColorAttachment],
+    descriptor: &RenderPipelineDescriptor,
+    pass: &RenderPassKey,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut put = |value: u64| out.extend_from_slice(&value.to_le_bytes());
+    for binding in bindings {
+        put(u64::from(binding.binding));
+        put(u64::from(binding.stride));
+        put(binding.input_rate.as_raw() as u64);
+    }
+    for attribute in attributes {
+        put(u64::from(attribute.location));
+        put(u64::from(attribute.binding));
+        put(attribute.format.as_raw() as u64);
+        put(u64::from(attribute.offset));
+    }
+    for divisor in divisors {
+        put(u64::from(divisor.binding));
+        put(u64::from(divisor.divisor));
+    }
+    for color in colors {
+        for field in [
+            color.pixel_format,
+            u64::from(color.blending),
+            color.source_rgb,
+            color.destination_rgb,
+            color.rgb_operation,
+            color.source_alpha,
+            color.destination_alpha,
+            color.alpha_operation,
+            color.write_mask,
+        ] {
+            put(field);
+        }
+    }
+    put(descriptor.depth_format);
+    put(descriptor.stencil_format);
+    put(descriptor.sample_count);
+    put(u64::from(descriptor.alpha_to_coverage));
+    put(u64::from(descriptor.alpha_to_one));
+    put(u64::from(descriptor.rasterization));
+    put(pass.colors.len() as u64);
+    out
+}
+
 fn binding_stride(stream: u32, layout: &VertexLayout) -> Result<u32, String> {
     let stride = if layout.step_function == 0 {
         0
@@ -835,6 +1022,84 @@ pub(super) unsafe extern "C" fn render_pipeline_dealloc(receiver: Id, _sel: Sel)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pipeline::warm::{Variant, Warm};
+
+    fn key() -> RenderVariantKey {
+        RenderVariantKey {
+            topology: PRIMITIVE_LINE,
+            viewport_count: 2,
+            cull_mode: CULL_MODE_BACK,
+            winding: WINDING_COUNTER_CLOCKWISE,
+            fill_mode: TRIANGLE_FILL_MODE_LINES,
+            depth_clip: MTL_DEPTH_CLIP_MODE_CLAMP,
+            depth: DepthStencilKey {
+                compare: 1,
+                write: true,
+                stencil: true,
+                front: [1, 2, 3, 4, 5, 6],
+                back: [6, 5, 4, 3, 2, 1],
+            },
+            resolve_mask: 0b101,
+            depth_resolve: Some(DepthResolve {
+                format: vk::Format::D32_SFLOAT,
+                depth_mode: vk::ResolveModeFlags::SAMPLE_ZERO,
+                stencil_mode: vk::ResolveModeFlags::NONE,
+            }),
+        }
+    }
+
+    #[test]
+    fn a_render_variant_survives_its_record() {
+        let mut bytes = Vec::new();
+        key().encode(&mut bytes);
+        assert_eq!(bytes.len(), RenderVariantKey::SIZE);
+        assert_eq!(RenderVariantKey::decode(&bytes), Some(key()));
+        let plain = RenderVariantKey {
+            depth_resolve: None,
+            ..key()
+        };
+        bytes.clear();
+        plain.encode(&mut bytes);
+        assert_eq!(RenderVariantKey::decode(&bytes), Some(plain));
+    }
+
+    #[test]
+    fn a_damaged_render_variant_is_refused() {
+        let mut bytes = Vec::new();
+        RenderVariantKey {
+            viewport_count: 0,
+            ..key()
+        }
+        .encode(&mut bytes);
+        assert_eq!(RenderVariantKey::decode(&bytes), None);
+        assert_eq!(RenderVariantKey::decode(&bytes[1..]), None);
+    }
+
+    #[test]
+    fn a_drawn_render_variant_is_replayed_by_the_next_open() {
+        let path = std::env::temp_dir()
+            .join(format!("rosemary-render-warm-{}", std::process::id()))
+            .join("render-variants.bin");
+        std::fs::create_dir_all(path.parent().expect("a directory")).expect("a directory");
+        let identity =
+            crate::pipeline::warm::render_identity([("vs", &[1, 2]), ("fs", &[3])], &[0], &[7; 16]);
+        let warm = Warm::<RenderVariantKey>::open(&path);
+        assert!(warm.variants(&identity).is_empty());
+        warm.record(&identity, key());
+        warm.record(&identity, key());
+        assert_eq!(
+            Warm::<RenderVariantKey>::open(&path).variants(&identity),
+            vec![key()]
+        );
+        let other =
+            crate::pipeline::warm::render_identity([("vs", &[1, 2]), ("fs", &[3])], &[1], &[7; 16]);
+        assert!(
+            Warm::<RenderVariantKey>::open(&path)
+                .variants(&other)
+                .is_empty()
+        );
+        let _ = std::fs::remove_dir_all(path.parent().expect("a directory"));
+    }
 
     #[test]
     fn per_instance_step_rate_becomes_a_vertex_divisor() {
