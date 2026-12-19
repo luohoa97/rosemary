@@ -715,7 +715,11 @@ fn place(host: &mut Host) -> bool {
     // not move the canvas. Sent when either differs, and committed with it.
     // The canvas and not the taller surface: the hidden row is behind the
     // header bar, whose input is the host's.
-    let regions = (canvas, DIALOG_UP.get());
+    // A toplevel pointer lock (KWin, Hyprland) activates only inside the
+    // surface's input region, so it keeps the canvas in it as Cordial's
+    // Android window does; the game's subsurface still takes its own clicks.
+    let claims = cordialhost::pointer::claims_whole_window(DIALOG_UP.get());
+    let regions = (canvas, claims);
     if child.regions != Some(regions) {
         trace!(
             "regions refresh: canvas {canvas:?} dialog_up={} (was {:?})",

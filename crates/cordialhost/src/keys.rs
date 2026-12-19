@@ -32,6 +32,23 @@ pub enum Input {
     Preedit { text: String, cursor: i32 },
 }
 
+/// A release for every key still held, as `(hardware keycode, keyval)` pairs,
+/// for a window that lost focus: its key-up events go to whoever has focus now.
+pub fn release_all(held: &[(u32, u32)]) -> Vec<Input> {
+    held.iter()
+        .map(|&(keycode, keyval)| {
+            let scancode = scancode_from_gdk(keycode);
+            Input::Key {
+                scancode,
+                key: keycode_from_keyval(keyval, scancode),
+                modifiers: modifiers(0, scancode, false),
+                down: false,
+                repeat: false,
+            }
+        })
+        .collect()
+}
+
 /// `SDLK_SCANCODE_MASK`: keycodes of keys with no character are their
 /// scancode with this set.
 const SCANCODE_MASK: u32 = 1 << 30;
@@ -221,6 +238,17 @@ fn side(scancode: u32) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn losing_focus_releases_every_held_key_once() {
+        let released = release_all(&[(30 + 8, 0x61), (50 + 8, 0x6d)]);
+        assert_eq!(released.len(), 2);
+        for (input, scancode) in released.iter().zip([sc::A, sc::M]) {
+            let Input::Key { scancode: got, down, repeat, .. } = input else { panic!("not a key") };
+            assert_eq!((*got, *down, *repeat), (scancode, false, false));
+        }
+        assert!(release_all(&[]).is_empty());
+    }
 
     #[test]
     fn letters_digits_and_editing_keys_map_from_evdev() {

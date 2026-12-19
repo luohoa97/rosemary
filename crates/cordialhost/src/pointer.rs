@@ -222,6 +222,12 @@ pub fn lock_on_toplevel() -> bool {
     })
 }
 
+/// Whether the host surface's input region covers the canvas: a dialog is up,
+/// or the lock is constrained on the toplevel and must activate there.
+pub fn claims_whole_window(dialog_up: bool) -> bool {
+    cordial_window_policy::claims_whole_window(dialog_up, lock_on_toplevel(), false)
+}
+
 pub fn choose_toplevel(chosen: &str, desktop: &str, session: &str, hyprland: bool) -> bool {
     cordial_window_policy::lock_on_toplevel(chosen, desktop, session, hyprland)
 }
