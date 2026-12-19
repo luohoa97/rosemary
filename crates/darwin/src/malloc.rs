@@ -64,7 +64,7 @@ use core::ffi::{c_char, c_int, c_uint, c_void};
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicIsize, AtomicPtr, AtomicU32, AtomicUsize, Ordering,
 };
-use std::sync::{Once, OnceLock};
+use std::sync::Once;
 
 use libmimalloc_sys as mi;
 
