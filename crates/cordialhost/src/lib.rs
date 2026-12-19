@@ -24,7 +24,7 @@ mod registry;
 mod title;
 pub mod trace;
 
-pub use geometry::{Change, Layout, Rect, Sizing, layout};
+pub use geometry::{Change, Layout, Rect, Regions, Sizing, layout, regions_due};
 pub use keys::{Input, scancode_from_gdk};
 pub use quit::QuitMode;
 pub use registry::{Close, HostId, Key, Reaped, Registry, Slot};
@@ -47,3 +47,6 @@ pub use pointer::PointerCapture;
 pub use wayland::Subsurface;
 #[cfg(target_os = "linux")]
 pub use window::{HostWindow, KeyStats};
+
+/// Cordial's shared background-slowdown policy, re-exported for the runtime.
+pub use cordial_window_policy::{THROTTLED_PRESENT_INTERVAL_MS, Throttle};

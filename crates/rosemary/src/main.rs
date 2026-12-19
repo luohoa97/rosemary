@@ -23,6 +23,7 @@ mod host_embed;
 mod host_pointer;
 mod prefix_cli;
 mod server_cli;
+mod shaders_cli;
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -389,6 +390,12 @@ enum Command {
     },
     /// Compile a program's x86-64 code into the on-disk code cache without running it
     Aot(AotOptions),
+    /// Translate an application's Metal shader libraries into the shader cache without running it
+    #[command(disable_help_flag = true)]
+    Shaders {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -431,6 +438,7 @@ fn main() -> ExitCode {
         Some(Command::Server { args }) => server_cli::command(args.into_iter()),
         Some(Command::Desktop { args }) => desktop_cli::command(args.into_iter()),
         Some(Command::Aot(options)) => aot(options),
+        Some(Command::Shaders { args }) => shaders_cli::command(args.into_iter()),
         Some(Command::Run {
             options,
             mut program,

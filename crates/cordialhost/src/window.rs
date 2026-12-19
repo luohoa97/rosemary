@@ -416,14 +416,15 @@ impl HostWindow {
     /// the subsurface, and out of the opaque region so a canvas lowered under
     /// a dialog shows through. An opaque region that covered it let the
     /// compositor skip the subsurface and show the window as a flat colour.
-    /// Takes effect with the next commit of the surface.
+    /// Takes effect with the next commit of the surface GDK makes, which may
+    /// never come: the input rectangles are returned, for the caller to send
+    /// on the wire as well (`Subsurface::set_parent_input_region`). `None`
+    /// when the window has no surface.
     ///
     /// Adapted from Cordial's `host_window.rs` (GPL-3.0-or-later).
-    pub fn refresh_regions(&self, canvas: Rect, dialog_up: bool) {
+    pub fn refresh_regions(&self, canvas: Rect, dialog_up: bool) -> Option<Vec<Rect>> {
         let api = self.api;
-        let Some(surface) = self.surface() else {
-            return;
-        };
+        let surface = self.surface()?;
         // SAFETY: a live surface and regions made and destroyed here; GDK
         // copies what it is given.
         unsafe {
@@ -441,6 +442,7 @@ impl HostWindow {
             let input = self.region(&rects);
             (api.gdk_surface_set_input_region)(surface, input);
             (api.cairo_region_destroy)(input);
+            let input = rects;
 
             let (mut dx, mut dy) = (0.0_f64, 0.0_f64);
             (api.gtk_native_get_surface_transform)(self.window, &mut dx, &mut dy);
@@ -462,6 +464,26 @@ impl HostWindow {
                 (api.cairo_region_subtract_rectangle)(opaque, &hole);
                 (api.gdk_surface_set_opaque_region)(surface, opaque);
                 (api.cairo_region_destroy)(opaque);
+            }
+            Some(input)
+        }
+    }
+
+    /// How many frames GTK has drawn the window in, or 0 before it has a
+    /// surface. A frame is where GTK lays the window out again and may set
+    /// its own input region over the one [`Self::refresh_regions`] set, so a
+    /// change in this is the cue to set it again.
+    pub fn frame_counter(&self) -> i64 {
+        let Some(surface) = self.surface() else {
+            return 0;
+        };
+        // SAFETY: a live surface; its frame clock, when it has one, is GDK's
+        // and lives as long as the surface.
+        unsafe {
+            let clock = (self.api.gdk_surface_get_frame_clock)(surface);
+            match clock.is_null() {
+                true => 0,
+                false => (self.api.gdk_frame_clock_get_frame_counter)(clock),
             }
         }
     }
@@ -605,6 +627,19 @@ impl HostWindow {
     /// [`Self::take_fullscreen_change`].
     pub fn is_fullscreen(&self) -> bool {
         self.fullscreen.get()
+    }
+
+    /// Whether nobody can see the window: minimised, or `suspended`, which is
+    /// what a compositor reports for one on another workspace or fully covered.
+    pub fn is_hidden(&self) -> bool {
+        /// `GDK_TOPLEVEL_STATE_MINIMIZED` and `GDK_TOPLEVEL_STATE_SUSPENDED`.
+        const HIDDEN: c_int = 1 | (1 << 16);
+        // SAFETY: a live window; its surface is a `GdkToplevel`, and null
+        // before the window is mapped.
+        unsafe {
+            let surface = (self.api.gtk_native_get_surface)(self.window);
+            !surface.is_null() && (self.api.gdk_toplevel_get_state)(surface) & HIDDEN != 0
+        }
     }
 
     /// The window's `GtkWidget`, which a dialog is presented over. Valid for as

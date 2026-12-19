@@ -11,7 +11,7 @@ libc.workspace = true
 # `prefix`, and pure Rust.
 flate2 = "1"
 # Window decisions shared with the Android runtime, so the two hosts cannot drift.
-cordial-window-policy = { git = "https://github.com/luohoa97/cordial", rev = "8b6d76311e85fa5ecc41f68aef29288f8a441737" }
+cordial-window-policy = { git = "https://github.com/luohoa97/cordial", rev = "352f05c2039748e1eed5e439f4c5d45bfb544859" }
 
 [lints]
 workspace = true

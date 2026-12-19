@@ -51,6 +51,23 @@ summary. `--no-progress` turns it off; it is never drawn when standard error is
 not a terminal, under `--detach`, or with `TERM=dumb`, and `NO_COLOR` drops
 its colours.
 
+## Translating Metal shaders ahead of time
+
+```sh
+rosemary shaders <app.app or directory>... [--all-adapters] [--threads N]
+rosemary shaders --probe
+```
+
+Translates every `.metallib` and shader pack under the paths to SPIR-V for this machine's GPU and
+stores the result in the shader cache, so a first launch finds its libraries translated instead of
+translating them on the thread that is drawing. Libraries are found by their `MTLB` header, so packs
+that hold many of them work. The cache is keyed by the GPU's profile, so run it on the machine that
+will play, with the same `ROSEMARY_SHADER_CACHE` / `XDG_CACHE_HOME` as the game. Functions with
+function constants are translated again with the program's values when it makes them. A `.shaders`
+file of Metal source is translated as if passed unchanged to `newLibraryWithSource:` with no macros;
+a program that passes anything else misses the cache and translates at use (INFERRED, not observed). `--probe` lists which pipeline-related Vulkan
+extensions each adapter exposes. Only the files named are read.
+
 ## Entering a shell
 
 Rosemary ships a full MiniDarwin base system, including basic utilities like `bash` and `zsh`.
@@ -104,6 +121,7 @@ ROSEMARY_DESKTOP=1600x900 rosemary desktop --foreground
 | `ROSEMARY_GUI` | `0` | (macOS only) Turn on the built in GUI and its hotkeys. See the GUI section. `ROSEMARY_GUI_OPEN=1` also shows it from the first frame. |
 | `ROSEMARY_WHEEL_SCALE` | `2.0` | Multiplies the line count of each notch of a stepped mouse wheel. Touchpad scrolling is never scaled. |
 | `ROSEMARY_TRACE_EVENT` | unset | Print appkit's input events, including the raw wheel values SDL gave and the `NSEvent` scroll fields the guest is handed. |
+| `ROSEMARY_WEBVIEW_CLOSE` | unset | When the user closes a web view's dialog, Rosemary presses the close button the guest draws around the page, since the guest never hears of the close. `click:DX,DY` clicks that many points from the view's top left if no button is found, `none` does nothing. |
 | `ROSEMARY_FPS` | unset | (macOS only) Print the guest's frame rate every this many seconds. Unlike `ROSEMARY_PROFILE`, it never suspends a thread, so it also works under `rosemary-hv`. |
 | `ROSEMARY_HV_16K_PAGES` | `0` | (`rosemary-hv`) Use a 16 KiB translation granule. The default is 4 KiB. |
 | `ROSEMARY_HV_BACKTRACE` | unset | (`rosemary-hv`) Print the guest frame chain each time it makes the named BSD syscall or Mach trap. |

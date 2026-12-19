@@ -200,8 +200,8 @@ pub(crate) fn note_hosted(window: usize, what: &str, facts: &Facts) {
 static OVERSCANS: Mutex<Vec<(usize, f64)>> = Mutex::new(Vec::new());
 
 /// How far a hosted window's content reaches up under where its titlebar
-/// would be, in points: the titlebar's height for a titled, not full-screen
-/// window that is full-size-content with a transparent titlebar, else zero.
+/// would be, in points: the titlebar's height for a titled window that is
+/// full-size-content with a transparent titlebar, else zero.
 ///
 /// A guest in that state draws a titlebar-sized row of its own at the top of
 /// its content and lays its interface out below it, trusting the transparent
@@ -209,8 +209,14 @@ static OVERSCANS: Mutex<Vec<(usize, f64)>> = Mutex::new(Vec::new());
 /// this on its app pages and draws "Roblox" in the row; showing the guest a
 /// different mask, height or set of buttons did not stop it. The host hides
 /// the row under its own header bar instead, which is what this measures.
+///
+/// Full screen included. This used to answer zero there, on the reasoning
+/// that a full-screen Mac window has no titlebar; but the player draws the
+/// row all the same, and on 0.5.20 F11 on the home page showed a grey strip
+/// labelled "Roblox" across the top of the screen, in the swapchain. The host
+/// hides it above the output instead (`cordialhost::layout`).
 pub(crate) fn overscan_for(facts: &Facts) -> f64 {
-    match facts.titled && facts.full_size && facts.titlebar_color.is_some() && !facts.fullscreen {
+    match facts.titled && facts.full_size && facts.titlebar_color.is_some() {
         true => f64::from(theme().titlebar_height),
         false => 0.0,
     }
@@ -2913,11 +2919,17 @@ mod tests {
             ..app_page.clone()
         };
         assert_eq!(overscan_for(&game), 0.0);
+        // The player draws its row in full screen too, so it is still asked
+        // for; the host decides where it goes.
+        let full_screen = Facts {
+            fullscreen: true,
+            ..app_page.clone()
+        };
+        assert_eq!(
+            overscan_for(&full_screen),
+            f64::from(theme().titlebar_height)
+        );
         for facts in [
-            Facts {
-                fullscreen: true,
-                ..app_page.clone()
-            },
             Facts {
                 titled: false,
                 ..app_page.clone()

@@ -115,6 +115,8 @@ api! {
     gtk_widget_get_height: fn(Ptr) -> c_int;
     gdk_surface_get_width: fn(Ptr) -> c_int;
     gdk_surface_get_height: fn(Ptr) -> c_int;
+    gdk_surface_get_frame_clock: fn(Ptr) -> Ptr;
+    gdk_frame_clock_get_frame_counter: fn(Ptr) -> i64;
     gdk_surface_set_input_region: fn(Ptr, Ptr);
     gdk_surface_set_opaque_region: fn(Ptr, Ptr);
     cairo_region_create: fn() -> Ptr;
@@ -122,6 +124,7 @@ api! {
     cairo_region_union_rectangle: fn(Ptr, *const CairoRectInt) -> c_int;
     cairo_region_subtract_rectangle: fn(Ptr, *const CairoRectInt) -> c_int;
     gtk_native_get_surface: fn(Ptr) -> Ptr;
+    gdk_toplevel_get_state: fn(Ptr) -> c_int;
     gtk_native_get_surface_transform: fn(Ptr, *mut f64, *mut f64);
     gtk_drawing_area_new: fn() -> Ptr;
     gtk_css_provider_new: fn() -> Ptr;
