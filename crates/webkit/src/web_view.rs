@@ -1424,6 +1424,78 @@ fn did_close(id: usize) {
     if answers {
         // SAFETY: the delegate answers the selector, `void (id, SEL, id)`.
         unsafe { send!(view.ui, "webViewDidClose:", view.object => Id; ()) };
+    } else {
+        drive_guest_close(view.object);
+    }
+}
+
+const SDL_SCANCODE_ESCAPE: u32 = 41;
+const SDL_KEYCODE_ESCAPE: u32 = 0x1b;
+
+/// How the guest is asked to close the view its own chrome frames.
+enum GuestClose {
+    None,
+    Escape,
+    /// A click at this offset in points from the view's top left corner,
+    /// where the guest's own close button is expected.
+    Click(f32, f32),
+}
+
+fn guest_close_mode() -> GuestClose {
+    match std::env::var("ROSEMARY_WEBVIEW_CLOSE").as_deref() {
+        Ok("none") => GuestClose::None,
+        Ok(spec) if spec.starts_with("click:") => {
+            let mut parts = spec["click:".len()..].split(',');
+            match (
+                parts.next().and_then(|v| v.parse().ok()),
+                parts.next().and_then(|v| v.parse().ok()),
+            ) {
+                (Some(dx), Some(dy)) => GuestClose::Click(dx, dy),
+                _ => GuestClose::Escape,
+            }
+        }
+        _ => GuestClose::Escape,
+    }
+}
+
+/// The guest draws its own frame (close button, title) around the page and
+/// only drops the view when that frame's close button is used, and it has no
+/// `webViewDidClose:` to hear of ours. Closing our dialog leaves that frame
+/// up around an empty body, so ask the guest for the close its own button
+/// makes, through the input it already reads.
+///
+/// FIXME (ACCURACY): INFERRED. That Escape, or a click at the configured
+/// offset, reaches the guest's close path is unobserved; what the guest's
+/// button does is not known. `ROSEMARY_WEBVIEW_CLOSE` selects `escape`
+/// (default), `click:DX,DY` or `none` so a run can tell which works.
+fn drive_guest_close(object: Id) {
+    let mode = guest_close_mode();
+    if matches!(mode, GuestClose::None) {
+        return;
+    }
+    // SAFETY: a live view, on the pump thread.
+    let Some(frame) = (unsafe { appkit::view::presentation_frame(object) }) else {
+        return;
+    };
+    let window = sdl3::video::window_id(frame.window);
+    match mode {
+        GuestClose::Escape => {
+            use appkit::script::drive;
+            drive::key(window, SDL_SCANCODE_ESCAPE, SDL_KEYCODE_ESCAPE, 0, true);
+            drive::key(window, SDL_SCANCODE_ESCAPE, SDL_KEYCODE_ESCAPE, 0, false);
+        }
+        GuestClose::Click(dx, dy) => {
+            const LEFT: u8 = 1;
+            let density = f64::from(sdl3::video::window_pixel_density(frame.window)).max(1.0);
+            let x = (f64::from(frame.x) / density) as f32 + dx;
+            let y = (f64::from(frame.y) / density) as f32 + dy;
+            appkit::script::drive::button(window, LEFT, true, 1, x, y);
+            appkit::script::drive::button(window, LEFT, false, 1, x, y);
+        }
+        GuestClose::None => {}
+    }
+    if engine::tracing() {
+        eprintln!("rosemary: webkit: asked the guest to close its view");
     }
 }
 
