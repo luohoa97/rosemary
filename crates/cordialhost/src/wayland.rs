@@ -14,6 +14,10 @@ use crate::dl::{self, Ptr};
 const WL_DISPLAY_GET_REGISTRY: u32 = 1;
 const WL_REGISTRY_BIND: u32 = 0;
 const WL_SUBCOMPOSITOR_GET_SUBSURFACE: u32 = 1;
+const WL_COMPOSITOR_CREATE_REGION: u32 = 1;
+const WL_REGION_DESTROY: u32 = 0;
+const WL_REGION_ADD: u32 = 1;
+const WL_SURFACE_SET_INPUT_REGION: u32 = 5;
 const WL_SURFACE_COMMIT: u32 = 6;
 const WL_SUBSURFACE_DESTROY: u32 = 0;
 const WL_SUBSURFACE_SET_POSITION: u32 = 1;
@@ -22,6 +26,8 @@ const WL_SUBSURFACE_PLACE_BELOW: u32 = 3;
 const WL_SUBSURFACE_SET_DESYNC: u32 = 5;
 const WL_MARSHAL_FLAG_DESTROY: u32 = 1;
 const SUBCOMPOSITOR_VERSION: u32 = 1;
+/// `create_region` is in version 1.
+const COMPOSITOR_VERSION: u32 = 1;
 
 type Marshal = unsafe extern "C" fn(Ptr, u32, *const c_void, u32, u32, ...) -> Ptr;
 
@@ -41,6 +47,8 @@ struct Client {
     wl_registry_interface: Ptr,
     wl_subcompositor_interface: Ptr,
     wl_subsurface_interface: Ptr,
+    wl_compositor_interface: Ptr,
+    wl_region_interface: Ptr,
 }
 
 // SAFETY: function pointers and the addresses of libwayland's own statics.
@@ -84,6 +92,8 @@ fn client() -> Result<&'static Client, &'static str> {
                 wl_registry_interface: symbol!(wl_registry_interface),
                 wl_subcompositor_interface: symbol!(wl_subcompositor_interface),
                 wl_subsurface_interface: symbol!(wl_subsurface_interface),
+                wl_compositor_interface: symbol!(wl_compositor_interface),
+                wl_region_interface: symbol!(wl_region_interface),
             })
         })
         .as_ref()
@@ -104,6 +114,7 @@ struct RegistryListener {
 #[derive(Default)]
 struct Globals {
     subcompositor: Option<(u32, u32)>,
+    compositor: Option<(u32, u32)>,
 }
 
 unsafe extern "C" fn global(
@@ -118,6 +129,8 @@ unsafe extern "C" fn global(
     let (globals, interface) = unsafe { (&mut *(data as *mut Globals), CStr::from_ptr(interface)) };
     if interface == c"wl_subcompositor" {
         globals.subcompositor = Some((name, version));
+    } else if interface == c"wl_compositor" {
+        globals.compositor = Some((name, version));
     }
 }
 
@@ -133,6 +146,10 @@ pub struct Subsurface {
     client: &'static Client,
     display: Ptr,
     subcompositor: Ptr,
+    /// GDK has its own; this one makes the regions
+    /// [`Self::set_parent_input_region`] sends, or is null when the bind
+    /// failed and only GDK's region is sent.
+    compositor: Ptr,
     subsurface: Ptr,
     position: (i32, i32),
     /// Whether it is above its parent, which is where a subsurface starts.
@@ -216,8 +233,32 @@ impl Subsurface {
                     Ok(subcompositor)
                 }
             };
+            let compositor = match globals.compositor {
+                Some((name, advertised)) if rounded != -1 => {
+                    let version = advertised.min(COMPOSITOR_VERSION);
+                    let compositor = (client.wl_proxy_marshal_flags)(
+                        registry,
+                        WL_REGISTRY_BIND,
+                        client.wl_compositor_interface,
+                        version,
+                        0,
+                        name,
+                        *(client.wl_compositor_interface as *const *const c_char),
+                        version,
+                        std::ptr::null_mut::<c_void>(),
+                    );
+                    if !compositor.is_null() {
+                        (client.wl_proxy_set_queue)(compositor, std::ptr::null_mut());
+                    }
+                    compositor
+                }
+                _ => std::ptr::null_mut(),
+            };
             (client.wl_proxy_destroy)(registry);
             (client.wl_event_queue_destroy)(queue);
+            if bound.is_err() && !compositor.is_null() {
+                (client.wl_proxy_destroy)(compositor);
+            }
             let subcompositor = bound?;
             if subcompositor.is_null() {
                 return Err("wl_registry.bind of wl_subcompositor failed".into());
@@ -272,6 +313,7 @@ impl Subsurface {
                 client,
                 display,
                 subcompositor,
+                compositor,
                 subsurface,
                 position: at,
                 above: true,
@@ -350,6 +392,83 @@ impl Subsurface {
         }
     }
 
+    /// Give `parent` the input region `rects`, on the wire and at once, for
+    /// its next commit (the caller's `commit_parent`). False when there is no
+    /// compositor to make the region with.
+    ///
+    /// GDK's own `gdk_surface_set_input_region` is not enough on its own. It
+    /// sends nothing until GDK next commits the surface, which is only when
+    /// GTK renders with damage; and GTK sets a region of its own, the whole
+    /// window less its shadow, whenever it lays the toplevel out again, in a
+    /// frame that commits it (Cordial measured the second on a resize).
+    /// INFERRED from the code and the trace, not observed on the wire: leaving
+    /// full screen on 0.5.21 did both. The header bar's reveal animation laid
+    /// the window out frame after frame, the hole over the canvas set after
+    /// the last of them was never sent, and GTK's region, which covers the
+    /// canvas, stayed. With the game's
+    /// surface below the window for the overscan, the pointer then went to
+    /// the window and never to the game (`WINDOW_MOUSE_LEAVE`, and no motion
+    /// or click reached SDL again, in or out of the window), while the keys,
+    /// which the host forwards, and devctl's clicks, which skip the
+    /// compositor, still worked. Cordial's Android host sends its opaque
+    /// region over the raw wire for the same reason.
+    ///
+    /// The caller holds `sdl3::compositor::guard()`.
+    ///
+    /// # Safety
+    ///
+    /// `parent` must be the live `wl_surface` this is a subsurface of.
+    pub unsafe fn set_parent_input_region(&self, parent: Ptr, rects: &[crate::Rect]) -> bool {
+        if self.compositor.is_null() {
+            return false;
+        }
+        // SAFETY: a live compositor and surface on this connection; the region
+        // is made, used and destroyed here, and the surface keeps a copy.
+        unsafe {
+            let region = (self.client.wl_proxy_marshal_flags)(
+                self.compositor,
+                WL_COMPOSITOR_CREATE_REGION,
+                self.client.wl_region_interface,
+                (self.client.wl_proxy_get_version)(self.compositor),
+                0,
+                std::ptr::null_mut::<c_void>(),
+            );
+            if region.is_null() {
+                return false;
+            }
+            for rect in rects {
+                (self.client.wl_proxy_marshal_flags)(
+                    region,
+                    WL_REGION_ADD,
+                    std::ptr::null(),
+                    (self.client.wl_proxy_get_version)(region),
+                    0,
+                    rect.x as c_int,
+                    rect.y as c_int,
+                    rect.width as c_int,
+                    rect.height as c_int,
+                );
+            }
+            (self.client.wl_proxy_marshal_flags)(
+                parent,
+                WL_SURFACE_SET_INPUT_REGION,
+                std::ptr::null(),
+                (self.client.wl_proxy_get_version)(parent),
+                0,
+                region,
+            );
+            (self.client.wl_proxy_marshal_flags)(
+                region,
+                WL_REGION_DESTROY,
+                std::ptr::null(),
+                (self.client.wl_proxy_get_version)(region),
+                WL_MARSHAL_FLAG_DESTROY,
+            );
+            (self.client.wl_display_flush)(self.display);
+        }
+        true
+    }
+
     /// Put the child above `parent`, as it starts, or below it.
     ///
     /// A GTK dialog is drawn into its parent's own surface, and a child
@@ -403,6 +522,9 @@ impl Drop for Subsurface {
                 WL_MARSHAL_FLAG_DESTROY,
             );
             (self.client.wl_proxy_destroy)(self.subcompositor);
+            if !self.compositor.is_null() {
+                (self.client.wl_proxy_destroy)(self.compositor);
+            }
             (self.client.wl_display_flush)(self.display);
         }
     }

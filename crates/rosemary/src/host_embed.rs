@@ -38,8 +38,8 @@ use std::thread::ThreadId;
 
 use appkit::embed::CommandChord;
 use cordialhost::{
-    Close, HostId, HostWindow, Input, Layout, QuitMode, Rect, Registry, Sizing, Slot, Subsurface,
-    layout, window_title,
+    Close, HostId, HostWindow, Input, Layout, QuitMode, Rect, Regions, Registry, Sizing, Slot,
+    Subsurface, layout, regions_due, window_title,
 };
 
 /// What selects this host. The one accepted value names Cordial's.
@@ -59,10 +59,14 @@ struct Child {
     /// How far up behind the header bar the window was last put, in logical
     /// pixels; see `cordialhost::layout`.
     overscan: i32,
+    /// Whether that overscan is behind the header bar, and so needs the window
+    /// below the host's surface. Not the same as a nonzero overscan: full
+    /// screen puts it above the output instead, with the window kept above.
+    behind_header: bool,
     /// Whether SDL has taken the size.
     sizing: Sizing,
     /// What the opaque and input regions were last made for.
-    regions: Option<(Rect, bool)>,
+    regions: Option<Regions>,
     /// Whether the window has been told it has the keyboard. A window made
     /// by a remake starts without, and is told on the next turn.
     focused: bool,
@@ -365,12 +369,14 @@ fn commit_parent(host: &Host) {
 }
 
 /// Put the canvas above the window, or below it for a dialog or while it
-/// reaches up behind the header bar. True when that was a change.
+/// reaches up behind the header bar. Not for a full-screen overscan, which is
+/// above the output: below the window there, the opaque window would cover
+/// the game. True when that was a change.
 fn stack(host: &mut Host) -> bool {
     let (Some(child), Some(parent)) = (host.child.as_mut(), host.window.wl_surface()) else {
         return false;
     };
-    let below = DIALOG_UP.get() || child.overscan > 0;
+    let below = DIALOG_UP.get() || child.behind_header;
     let _commits = sdl3::compositor::guard();
     // SAFETY: the host window's own surface, which the child was made a
     // subsurface of and which outlives it.
@@ -627,6 +633,7 @@ fn attach(host: &mut Host, sdl: sdl3::Window) -> bool {
         subsurface,
         placed: None,
         overscan: 0,
+        behind_header: false,
         sizing: Sizing::default(),
         regions: None,
         focused: false,
@@ -703,10 +710,11 @@ fn layout_for(host: &Host, child: &Child, canvas: Rect) -> Layout {
         false => 0,
     };
     let revealed = host.window.header_revealed();
-    let wanted = layout(canvas, requested, revealed, DIALOG_UP.get());
+    let fullscreen = host.window.is_fullscreen();
+    let wanted = layout(canvas, requested, revealed, fullscreen, DIALOG_UP.get());
     let held = wanted.see_through && host.window.set_see_through(true);
     let chosen = match held {
-        true => layout(canvas, 0, revealed, DIALOG_UP.get()),
+        true => layout(canvas, 0, revealed, fullscreen, DIALOG_UP.get()),
         false => wanted,
     };
     // A held turn must not clear the class it just set, or the next turn finds
@@ -718,7 +726,8 @@ fn layout_for(host: &Host, child: &Child, canvas: Rect) -> Layout {
     if chosen.overscan != child.overscan || held {
         trace!(
             "overscan: {} -> {} (guest asks {requested}, header revealed={revealed}, \
-             dialog_up={}, enabled={}){}; surface {:?} canvas {canvas:?}",
+             fullscreen={fullscreen}, dialog_up={}, enabled={}){}; surface {:?} \
+             canvas {canvas:?}",
             child.overscan,
             chosen.overscan,
             DIALOG_UP.get(),
@@ -781,22 +790,38 @@ fn place(host: &mut Host) -> bool {
     }
     child.placed = Some(rect);
     child.overscan = chosen.overscan;
+    child.behind_header = chosen.see_through;
     // The regions follow the canvas and whether a dialog is up, which does
-    // not move the canvas. Sent when either differs, and committed with it.
-    // The canvas and not the taller surface: the hidden row is behind the
-    // header bar, whose input is the host's.
+    // not move the canvas, and are written again behind GTK while the canvas
+    // is below the window (`cordialhost::regions_due`). The input region goes
+    // on the wire as well as to GDK, and is committed with the stacking
+    // `stack` sets this same turn. The canvas and not the taller surface: the
+    // hidden row is behind the header bar, whose input is the host's.
     // A toplevel pointer lock (KWin, Hyprland) activates only inside the
     // surface's input region, so it keeps the canvas in it as Cordial's
     // Android window does; the game's subsurface still takes its own clicks.
     let claims = cordialhost::pointer::claims_whole_window(DIALOG_UP.get());
-    let regions = (canvas, claims);
-    if child.regions != Some(regions) {
-        trace!(
-            "regions refresh: canvas {canvas:?} dialog_up={} (was {:?})",
-            regions.1, child.regions
-        );
+    let regions = Regions {
+        canvas,
+        dialog_up: claims,
+        below: DIALOG_UP.get() || child.behind_header,
+        frame: host.window.frame_counter(),
+    };
+    if regions_due(child.regions, regions) {
+        let what = |r: Regions| (r.canvas, r.dialog_up, r.below);
+        if child.regions.map(what) != Some(what(regions)) {
+            trace!(
+                "regions refresh: canvas {canvas:?} dialog_up={} below={} (was {:?})",
+                regions.dialog_up, regions.below, child.regions
+            );
+        }
         child.regions = Some(regions);
-        host.window.refresh_regions(regions.0, regions.1);
+        let rects = host.window.refresh_regions(canvas, regions.dialog_up);
+        if let (Some(rects), Some(parent)) = (rects, host.window.wl_surface()) {
+            // SAFETY: the host window's own surface, which the child is a
+            // subsurface of.
+            unsafe { child.subsurface.set_parent_input_region(parent, &rects) };
+        }
         commit = true;
     }
     // Not only on a change: SDL is asked again until it reports the size.

@@ -6574,6 +6574,50 @@ fn a_saved_pipeline_cache_is_taken_back_by_the_driver() {
     );
 }
 
+/// A draw state met once is compiled by the next pipeline state made from the
+/// same shaders and attachments, rather than by the first draw that asks.
+#[test]
+fn a_drawn_render_variant_is_compiled_by_the_next_pipeline_state() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let gpu = gpu_of(device).expect("a Vulkan device");
+    if gpu.max_viewports < 3 {
+        return;
+    }
+    let render = |device| {
+        // SAFETY: a render pipeline this test made.
+        unsafe { object::body::<pipeline::RenderPipeline>(resource_draw_pipeline(device)) }
+    };
+    let key = |state: &pipeline::RenderPipeline| {
+        // An odd viewport count no other test draws with, which no dynamic
+        // state removes from the key.
+        state.pipeline_key(&pipeline::RenderVariantKey {
+            topology: 3,
+            viewport_count: 3,
+            cull_mode: 0,
+            winding: 0,
+            fill_mode: 0,
+            depth_clip: 0,
+            depth: Default::default(),
+            resolve_mask: 0,
+            depth_resolve: None,
+        })
+    };
+    let state = render(device);
+    let key = key(state);
+    state.variant(&key).expect("the variant compiles");
+    let again = render(device);
+    if std::env::var_os("ROSEMARY_METAL_PREWARM").is_some_and(|value| value == "0")
+        || metal_translate::cache::directory().is_none()
+    {
+        assert!(!again.has_variant(&key), "prewarm off compiles nothing ahead");
+    } else {
+        assert!(again.has_variant(&key), "the drawn variant was compiled ahead");
+    }
+}
+
 /// A threadgroup size dispatched once is compiled by the next pipeline state
 /// made from the same function, rather than by its first dispatch.
 #[test]

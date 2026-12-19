@@ -11,6 +11,9 @@ pub struct Adapter {
     pub name: String,
     pub recommended_working_set: u64,
     pub target: metal_translate::TargetProfile,
+    /// Every device extension the driver lists, for a report of what a
+    /// pipeline strategy could use.
+    pub extensions: Vec<String>,
     /// The logical device, created the first time a Metal object needs one.
     /// Enumerating adapters must stay cheap: a guest asks for the device list
     /// long before it renders, and one of the adapters may never be used.
@@ -195,6 +198,11 @@ fn initialize() -> Result<State, String> {
                     name,
                     recommended_working_set: recommended_working_set(&memory, budget.as_ref()),
                     target,
+                    extensions: device_extensions
+                        .iter()
+                        .filter_map(|extension| extension.extension_name_as_c_str().ok())
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .collect(),
                     gpu: OnceLock::new(),
                 },
             ))

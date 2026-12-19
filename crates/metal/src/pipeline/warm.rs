@@ -1,5 +1,10 @@
-//! Which threadgroup sizes each compute pipeline was dispatched with last
-//! time, so the next launch compiles them when the pipeline state is made.
+//! Which variants of each pipeline were drawn or dispatched last time, so
+//! the next launch compiles them when the pipeline state is made.
+//!
+//! Compute records name a threadgroup size; render records name the draw
+//! state Vulkan bakes into a graphics pipeline. Both are replayed the same
+//! way and differ only in the payload and the file it is kept in.
+//!
 //!
 //! A Metal compute pipeline is compiled whole when it is made, and the
 //! threadgroup size is an argument of each dispatch. Vulkan bakes the size
@@ -21,10 +26,11 @@ use std::sync::{LazyLock, Mutex};
 
 use sha2::{Digest, Sha256};
 
-/// The file magic, which changes when the record layout does.
-const MAGIC: &[u8; 8] = b"RMCWARM1";
+use super::render::RenderVariantKey;
+
+/// The magic of the hash an identity is made with.
+const IDENTITY_MAGIC: &[u8; 8] = b"RMCWARM1";
 const IDENTITY_SIZE: usize = 32;
-const RECORD_SIZE: usize = IDENTITY_SIZE + 3 * size_of::<u32>();
 
 /// Records kept, past which nothing new is written: a guest which dispatches
 /// a fresh size every frame must not grow the file without end.
@@ -34,9 +40,41 @@ const RECORD_LIMIT: usize = 16_384;
 /// which does.
 const VARIABLE: &str = "ROSEMARY_METAL_PREWARM";
 
-/// One compute pipeline as the record names it.
+/// One pipeline as the record names it.
 pub(crate) type Identity = [u8; IDENTITY_SIZE];
-type Record = (Identity, [u32; 3]);
+
+/// What a record keeps beside the identity: one variant of the pipeline.
+pub(crate) trait Variant: Copy + Eq + std::hash::Hash + 'static {
+    /// The magic at the start of the file, which changes when the layout does.
+    const MAGIC: &'static [u8; 8];
+    const FILE: &'static str;
+    const SIZE: usize;
+    fn encode(&self, out: &mut Vec<u8>);
+    /// `None` for damage, or for a value no draw or dispatch could have made.
+    fn decode(bytes: &[u8]) -> Option<Self>;
+}
+
+impl Variant for [u32; 3] {
+    const MAGIC: &'static [u8; 8] = b"RMCWARM1";
+    const FILE: &'static str = "compute-variants.bin";
+    const SIZE: usize = 3 * size_of::<u32>();
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        for dimension in self {
+            out.extend_from_slice(&dimension.to_le_bytes());
+        }
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let dimension = |at: usize| {
+            let word = bytes.get(at * size_of::<u32>()..(at + 1) * size_of::<u32>())?;
+            Some(u32::from_le_bytes(word.try_into().expect("four bytes")))
+        };
+        let size = [dimension(0)?, dimension(1)?, dimension(2)?];
+        // A zero dimension is never dispatched; one here is damage.
+        size.iter().all(|dimension| *dimension != 0).then_some(size)
+    }
+}
 
 /// The SPIR-V, entry point and driver a compute pipeline is made from.
 ///
@@ -45,7 +83,7 @@ type Record = (Identity, [u32; 3]);
 /// this one's limits.
 pub(crate) fn identity(words: &[u32], name: &str, driver: &[u8; 16]) -> Identity {
     let mut hasher = Sha256::new();
-    hasher.update(MAGIC);
+    hasher.update(IDENTITY_MAGIC);
     hasher.update(driver);
     hasher.update((name.len() as u64).to_le_bytes());
     hasher.update(name.as_bytes());
@@ -55,35 +93,71 @@ pub(crate) fn identity(words: &[u32], name: &str, driver: &[u8; 16]) -> Identity
     hasher.finalize().into()
 }
 
-pub(crate) struct Warm {
-    path: PathBuf,
-    state: Mutex<State>,
+/// The shaders and state a graphics pipeline is made from, and the driver.
+///
+/// `state` is everything fixed at creation which Vulkan reads, flattened by
+/// the caller: a record for the same shaders under other attachments is a
+/// different pipeline, and would only cost a wasted compile.
+pub(crate) fn render_identity(
+    stages: [(&str, &[u32]); 2],
+    state: &[u8],
+    driver: &[u8; 16],
+) -> Identity {
+    let mut hasher = Sha256::new();
+    hasher.update(RenderVariantKey::MAGIC);
+    hasher.update(driver);
+    for (name, words) in stages {
+        hasher.update((name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        hasher.update((words.len() as u64).to_le_bytes());
+        for word in words {
+            hasher.update(word.to_le_bytes());
+        }
+    }
+    hasher.update(state);
+    hasher.finalize().into()
 }
 
-struct State {
-    records: HashSet<Record>,
+pub(crate) struct Warm<V: Variant> {
+    path: PathBuf,
+    state: Mutex<State<V>>,
+}
+
+struct State<V: Variant> {
+    records: HashSet<(Identity, V)>,
     /// Whether a write has failed, so a read-only directory is reported once
     /// rather than at every new dispatch size.
     failed: bool,
 }
 
-impl Warm {
-    /// The record for this build's shader cache, or `None` where the cache or
-    /// the replay is disabled.
+/// The record for this build's shader cache, or `None` where the cache or
+/// the replay is disabled.
+fn open_default<V: Variant>() -> Option<Warm<V>> {
+    if std::env::var_os(VARIABLE).is_some_and(|value| value == "0") {
+        return None;
+    }
+    let directory = metal_translate::cache::directory()?;
+    Some(Warm::open(&directory.join(V::FILE)))
+}
+
+impl Warm<[u32; 3]> {
     pub(crate) fn get() -> Option<&'static Self> {
-        static WARM: LazyLock<Option<Warm>> = LazyLock::new(|| {
-            if std::env::var_os(VARIABLE).is_some_and(|value| value == "0") {
-                return None;
-            }
-            let directory = metal_translate::cache::directory()?;
-            Some(Warm::open(&directory.join("compute-variants.bin")))
-        });
+        static WARM: LazyLock<Option<Warm<[u32; 3]>>> = LazyLock::new(open_default);
         WARM.as_ref()
     }
+}
 
+impl Warm<RenderVariantKey> {
+    pub(crate) fn get() -> Option<&'static Self> {
+        static WARM: LazyLock<Option<Warm<RenderVariantKey>>> = LazyLock::new(open_default);
+        WARM.as_ref()
+    }
+}
+
+impl<V: Variant> Warm<V> {
     pub(crate) fn open(path: &Path) -> Self {
         let records = std::fs::read(path)
-            .map(|file| decode(&file))
+            .map(|file| decode::<V>(&file))
             .unwrap_or_default();
         Self {
             path: path.to_owned(),
@@ -94,37 +168,42 @@ impl Warm {
         }
     }
 
-    /// The sizes recorded for `identity`.
-    pub(crate) fn sizes(&self, identity: &Identity) -> Vec<[u32; 3]> {
+    /// The variants recorded for `identity`, in the order of their encoding
+    /// so a replay compiles the same way each launch.
+    pub(crate) fn variants(&self, identity: &Identity) -> Vec<V> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut sizes = state
+        let mut variants = state
             .records
             .iter()
             .filter(|(id, _)| id == identity)
-            .map(|(_, size)| *size)
+            .map(|(_, variant)| *variant)
             .collect::<Vec<_>>();
-        sizes.sort_unstable();
-        sizes
+        variants.sort_by_cached_key(|variant| {
+            let mut bytes = Vec::with_capacity(V::SIZE);
+            variant.encode(&mut bytes);
+            bytes
+        });
+        variants
     }
 
-    /// Note that `identity` was dispatched with `size`.
+    /// Note that `identity` was dispatched or drawn as `variant`.
     ///
     /// Appended at once rather than at exit: a guest which is killed is the
     /// usual way a game session ends, and a record lost with it is a hitch
     /// back on the next launch. The append is one small write, made only on
     /// the dispatch which has just paid for a compile far longer than it.
-    pub(crate) fn record(&self, identity: &Identity, size: [u32; 3]) {
+    pub(crate) fn record(&self, identity: &Identity, variant: V) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.failed
             || state.records.len() >= RECORD_LIMIT
-            || !state.records.insert((*identity, size))
+            || !state.records.insert((*identity, variant))
         {
             return;
         }
-        if let Err(error) = append(&self.path, &encode_record(identity, size)) {
+        if let Err(error) = append::<V>(&self.path, &encode_record(identity, &variant)) {
             state.failed = true;
             crate::gpu::trace(format!(
-                "compute prewarm: writing {:?} failed: {error}",
+                "pipeline prewarm: writing {:?} failed: {error}",
                 self.path
             ));
         }
@@ -134,46 +213,40 @@ impl Warm {
 /// Append one record, writing the magic first where the file is new or
 /// empty. Records are written whole with `O_APPEND`, so two processes adding
 /// to one file interleave records rather than bytes.
-fn append(path: &Path, record: &[u8]) -> std::io::Result<()> {
+fn append<V: Variant>(path: &Path, record: &[u8]) -> std::io::Result<()> {
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)?;
-    let mut bytes = Vec::with_capacity(MAGIC.len() + record.len());
+    let mut bytes = Vec::with_capacity(V::MAGIC.len() + record.len());
     if file.metadata()?.len() == 0 {
-        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(V::MAGIC);
     }
     bytes.extend_from_slice(record);
     file.write_all(&bytes)
 }
 
-fn encode_record(identity: &Identity, size: [u32; 3]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(RECORD_SIZE);
+fn encode_record<V: Variant>(identity: &Identity, variant: &V) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(IDENTITY_SIZE + V::SIZE);
     bytes.extend_from_slice(identity);
-    for dimension in size {
-        bytes.extend_from_slice(&dimension.to_le_bytes());
-    }
+    variant.encode(&mut bytes);
     bytes
 }
 
 /// The records of a file, ignoring one a killed writer left half-written at
 /// the end. A file with the wrong magic is another layout and yields nothing.
-fn decode(file: &[u8]) -> HashSet<Record> {
-    let Some(body) = file.strip_prefix(MAGIC) else {
+fn decode<V: Variant>(file: &[u8]) -> HashSet<(Identity, V)> {
+    let Some(body) = file.strip_prefix(V::MAGIC) else {
         return HashSet::new();
     };
-    body.chunks_exact(RECORD_SIZE)
+    body.chunks_exact(IDENTITY_SIZE + V::SIZE)
         .take(RECORD_LIMIT)
         .filter_map(|record| {
-            let (identity, size) = record.split_at(IDENTITY_SIZE);
-            let mut dimensions = size
-                .chunks_exact(size_of::<u32>())
-                .map(|bytes| u32::from_le_bytes(bytes.try_into().expect("four bytes")));
-            let size = [dimensions.next()?, dimensions.next()?, dimensions.next()?];
-            // A zero dimension is never dispatched; one here is damage.
-            size.iter()
-                .all(|dimension| *dimension != 0)
-                .then(|| (identity.try_into().expect("an identity"), size))
+            let (identity, variant) = record.split_at(IDENTITY_SIZE);
+            Some((
+                identity.try_into().expect("an identity"),
+                V::decode(variant)?,
+            ))
         })
         .collect()
 }
@@ -195,18 +268,21 @@ mod tests {
         let path = scratch("replay");
         let one = identity(&[0x0723_0203, 1, 2], "main0", &[7; 16]);
         let other = identity(&[0x0723_0203, 1, 3], "main0", &[7; 16]);
-        let warm = Warm::open(&path);
-        assert!(warm.sizes(&one).is_empty());
+        let warm = Warm::<[u32; 3]>::open(&path);
+        assert!(warm.variants(&one).is_empty());
         warm.record(&one, [64, 1, 1]);
         warm.record(&one, [8, 8, 1]);
         warm.record(&one, [64, 1, 1]);
         warm.record(&other, [32, 1, 1]);
-        let reopened = Warm::open(&path);
-        assert_eq!(reopened.sizes(&one), vec![[8, 8, 1], [64, 1, 1]]);
-        assert_eq!(reopened.sizes(&other), vec![[32, 1, 1]]);
+        let reopened = Warm::<[u32; 3]>::open(&path);
+        assert_eq!(reopened.variants(&one), vec![[8, 8, 1], [64, 1, 1]]);
+        assert_eq!(reopened.variants(&other), vec![[32, 1, 1]]);
         // The repeat was not written twice.
         let length = std::fs::metadata(&path).expect("the file").len() as usize;
-        assert_eq!(length, MAGIC.len() + 3 * RECORD_SIZE);
+        assert_eq!(
+            length,
+            <[u32; 3]>::MAGIC.len() + 3 * (IDENTITY_SIZE + <[u32; 3]>::SIZE)
+        );
         let _ = std::fs::remove_dir_all(path.parent().expect("a directory"));
     }
 
@@ -223,16 +299,20 @@ mod tests {
     #[test]
     fn a_torn_or_foreign_file_is_not_trusted() {
         let one = identity(&[1], "a", &[0; 16]);
-        let mut file = MAGIC.to_vec();
-        file.extend_from_slice(&encode_record(&one, [16, 1, 1]));
-        file.extend_from_slice(&encode_record(&one, [32, 1, 1])[..RECORD_SIZE - 1]);
-        assert_eq!(decode(&file), HashSet::from([(one, [16, 1, 1])]));
-        let mut zero = MAGIC.to_vec();
-        zero.extend_from_slice(&encode_record(&one, [0, 1, 1]));
-        assert!(decode(&zero).is_empty());
+        let record = IDENTITY_SIZE + <[u32; 3]>::SIZE;
+        let mut file = <[u32; 3]>::MAGIC.to_vec();
+        file.extend_from_slice(&encode_record(&one, &[16, 1, 1]));
+        file.extend_from_slice(&encode_record(&one, &[32, 1, 1])[..record - 1]);
+        assert_eq!(
+            decode::<[u32; 3]>(&file),
+            HashSet::from([(one, [16, 1, 1])])
+        );
+        let mut zero = <[u32; 3]>::MAGIC.to_vec();
+        zero.extend_from_slice(&encode_record(&one, &[0, 1, 1]));
+        assert!(decode::<[u32; 3]>(&zero).is_empty());
         let mut foreign = file.clone();
         foreign[0] ^= 1;
-        assert!(decode(&foreign).is_empty());
-        assert!(decode(&[]).is_empty());
+        assert!(decode::<[u32; 3]>(&foreign).is_empty());
+        assert!(decode::<[u32; 3]>(&[]).is_empty());
     }
 }

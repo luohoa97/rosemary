@@ -115,6 +115,8 @@ api! {
     gtk_widget_get_height: fn(Ptr) -> c_int;
     gdk_surface_get_width: fn(Ptr) -> c_int;
     gdk_surface_get_height: fn(Ptr) -> c_int;
+    gdk_surface_get_frame_clock: fn(Ptr) -> Ptr;
+    gdk_frame_clock_get_frame_counter: fn(Ptr) -> i64;
     gdk_surface_set_input_region: fn(Ptr, Ptr);
     gdk_surface_set_opaque_region: fn(Ptr, Ptr);
     cairo_region_create: fn() -> Ptr;

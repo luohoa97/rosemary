@@ -51,6 +51,23 @@ summary. `--no-progress` turns it off; it is never drawn when standard error is
 not a terminal, under `--detach`, or with `TERM=dumb`, and `NO_COLOR` drops
 its colours.
 
+## Translating Metal shaders ahead of time
+
+```sh
+rosemary shaders <app.app or directory>... [--all-adapters] [--threads N]
+rosemary shaders --probe
+```
+
+Translates every `.metallib` and shader pack under the paths to SPIR-V for this machine's GPU and
+stores the result in the shader cache, so a first launch finds its libraries translated instead of
+translating them on the thread that is drawing. Libraries are found by their `MTLB` header, so packs
+that hold many of them work. The cache is keyed by the GPU's profile, so run it on the machine that
+will play, with the same `ROSEMARY_SHADER_CACHE` / `XDG_CACHE_HOME` as the game. Functions with
+function constants are translated again with the program's values when it makes them. A `.shaders`
+file of Metal source is translated as if passed unchanged to `newLibraryWithSource:` with no macros;
+a program that passes anything else misses the cache and translates at use (INFERRED, not observed). `--probe` lists which pipeline-related Vulkan
+extensions each adapter exposes. Only the files named are read.
+
 ## Entering a shell
 
 Rosemary ships a full MiniDarwin base system, including basic utilities like `bash` and `zsh`.
@@ -104,6 +121,7 @@ ROSEMARY_DESKTOP=1600x900 rosemary desktop --foreground
 | `ROSEMARY_GUI` | `0` | (macOS only) Turn on the built in GUI and its hotkeys. See the GUI section. `ROSEMARY_GUI_OPEN=1` also shows it from the first frame. |
 | `ROSEMARY_WHEEL_SCALE` | `2.0` | Multiplies the line count of each notch of a stepped mouse wheel. Touchpad scrolling is never scaled. |
 | `ROSEMARY_TRACE_EVENT` | unset | Print appkit's input events, including the raw wheel values SDL gave and the `NSEvent` scroll fields the guest is handed. |
+| `ROSEMARY_WEBVIEW_CLOSE` | unset | When the user closes a web view's dialog, Rosemary presses the close button the guest draws around the page, since the guest never hears of the close. `click:DX,DY` clicks that many points from the view's top left if no button is found, `none` does nothing. |
 | `ROSEMARY_FPS` | unset | (macOS only) Print the guest's frame rate every this many seconds. Unlike `ROSEMARY_PROFILE`, it never suspends a thread, so it also works under `rosemary-hv`. |
 | `ROSEMARY_HV_16K_PAGES` | `0` | (`rosemary-hv`) Use a 16 KiB translation granule. The default is 4 KiB. |
 | `ROSEMARY_HV_BACKTRACE` | unset | (`rosemary-hv`) Print the guest frame chain each time it makes the named BSD syscall or Mach trap. |
@@ -173,7 +191,7 @@ ROSEMARY_DESKTOP=1600x900 rosemary desktop --foreground
 | `ROSEMARY_METAL_PRESENTATION_MODE` | unset | Set the presentation mode used by Vulkan in Rosemary's Metal translation. Valid values are `immediate`, `fifo`, `fifo_relaxed`, and `mailbox`. With the native Metal backend on macOS, `immediate` disables display synchronization on the host `CAMetalLayer`; other values leave the guest layer’s `displaySyncEnabled` setting unchanged. |
 | `ROSEMARY_METAL_MAP_MIX_TO_FMIX` | unset | Map Metal's mix() to SPIR-V's fmix() operation directly, which trades floating point precision for performance. This is an **inaccurate** optimization, however, most applications will render perfectly fine with it. Ensure this option is disabled when writing bug reports on Metal applications. |
 | `ROSEMARY_SHADER_CACHE` | `$XDG_CACHE_HOME/rosemary/metal-shaders` | Where Metal shaders translated to SPIR-V are cached, together with each GPU's Vulkan pipeline cache (`pipelines-<vendor>-<device>-<uuid>.bin`), so a second run neither retranslates shaders nor recompiles pipelines. Falls back to `$HOME/.cache/rosemary/metal-shaders`. Each build of the translator keeps its own subdirectory and removes the others; `ROSEMARY_SHADER_CACHE_KEEP` keeps them. Set to `off`, `0` or the empty string to disable both caches. |
-| `ROSEMARY_METAL_PREWARM` | `1` | Remember the threadgroup sizes each compute shader was dispatched with, in `compute-variants.bin` beside the pipeline cache, and compile those variants when the game next makes the same compute pipeline state, rather than when its first dispatch of each size waits on the compile mid-frame. Records are kept per GPU driver and per translator build, and go with the shader cache when it is disabled or removed. `0` neither records nor replays, for comparing a run against one that does. Render pipelines are not recorded. |
+| `ROSEMARY_METAL_PREWARM` | `1` | Remember the threadgroup sizes each compute shader was dispatched with, in `compute-variants.bin` beside the pipeline cache, and compile those variants when the game next makes the same compute pipeline state, rather than when its first dispatch of each size waits on the compile mid-frame. Records are kept per GPU driver and per translator build, and go with the shader cache when it is disabled or removed. `0` neither records nor replays, for comparing a run against one that does. Graphics pipelines are recorded the same way, in `render-variants.bin`: each draw state Vulkan bakes into a variant (topology class, cull and winding, depth/stencil, resolve shape) is compiled when the game next makes the same pipeline state, keyed by its shaders, attachments and vertex layout. |
 | `ROSEMARY_REGION_COUNT_REUSE` | unset | (FreeBSD) Reuse the count of memory regions that `task_info(TASK_VM_INFO)` and the process's own information report, for up to a second. FreeBSD only counts them through `kern.proc.vmmap`, which also counts every region's resident pages while it holds the process's map lock: tens of milliseconds in a game's address space, during which its other threads cannot map memory, and some engines ask several times a second. Any value but `0` turns it on. Off by default because the count can then be up to a second out of date. |
 | `ROSEMARY_SCREEN_REFRESH_RATE` | unset | Hertz that guests are told the display refreshes at, in place of the host's mode: `NSScreen`/`UIScreen` `maximumFramesPerSecond` and the refresh-interval properties. |
 | `ROSEMARY_EXPOSE_LIBSYSTEM_EXTENSIONS` | unset | Whether to enable Rosemary specific extensions useful for implementing out of tree features to Rosemary. Disabled by default for full environment accuracy. Set to `1` to enable it - See `crates/darwin/src/rosemary/mod.rs` for more details. |
