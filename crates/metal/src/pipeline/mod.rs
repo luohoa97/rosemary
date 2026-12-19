@@ -10,6 +10,7 @@ pub(crate) use compute_descriptor::{
 mod descriptor;
 mod enums;
 mod link;
+pub(crate) mod prebuild;
 mod render;
 mod warm;
 

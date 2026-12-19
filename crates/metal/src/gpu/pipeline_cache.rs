@@ -28,6 +28,9 @@ pub(crate) struct PipelineCache {
     pub handle: vk::PipelineCache,
     /// The driver's `pipelineCacheUUID`, which names what its data is valid for.
     pub uuid: [u8; vk::UUID_SIZE],
+    /// Whether the cache started with nothing the driver accepted: a first
+    /// run, or a driver which changed since the last.
+    pub cold: bool,
     /// `None` where the shader cache is disabled.
     path: Option<PathBuf>,
     unsaved: AtomicU64,
@@ -62,6 +65,7 @@ impl PipelineCache {
             // match it.
             unsafe { device.create_pipeline_cache(&info, None) }
         };
+        let cold = data.is_empty();
         let handle = create(data)
             .or_else(|_| create(&[]))
             .unwrap_or_else(|error| {
@@ -84,6 +88,7 @@ impl PipelineCache {
         Self {
             handle,
             uuid: properties.pipeline_cache_uuid,
+            cold,
             path,
             unsaved: AtomicU64::new(0),
             saving: AtomicBool::new(false),

@@ -377,6 +377,8 @@ pub(crate) struct RenderPipeline {
     identity: super::warm::Identity,
     /// Compiles started when the state was made, which a draw waits on.
     ahead: super::ahead::Ahead,
+    /// What the prebuild file names this state by, once it is kept.
+    pub store_id: std::sync::OnceLock<super::prebuild::Id>,
     /// The topology class declared, which picks the variant compiled first.
     input_topology: u64,
     /// `ROSEMARY_METAL_PROFILE`: what its draws are totalled under.
@@ -578,6 +580,7 @@ impl RenderPipeline {
             variants: Mutex::new(Default::default()),
             identity,
             ahead: Default::default(),
+            store_id: Default::default(),
             input_topology: descriptor.input_topology,
             profile_label: crate::profile::pipeline_label(&[vertex, fragment]),
         };
@@ -592,7 +595,7 @@ impl RenderPipeline {
         self.ahead.start(|| self.compile_ahead_now());
     }
 
-    fn compile_ahead_now(&self) {
+    pub(crate) fn compile_ahead_now(&self) {
         if self.gpu.dynamic_render_state {
             // Metal compiles a pipeline state when it is made, so a game makes
             // them where a compile is affordable. With the draw state dynamic
@@ -629,18 +632,29 @@ impl RenderPipeline {
         let Some(warm) = super::warm::Warm::<RenderVariantKey>::get() else {
             return;
         };
-        for key in warm.variants(&self.identity) {
+        self.compile_recorded(&warm.variants(&self.identity));
+    }
+
+    /// Compile `keys`, which come from a record and so are only hints. The
+    /// number made.
+    pub(crate) fn compile_recorded(&self, keys: &[RenderVariantKey]) -> usize {
+        let mut made = 0;
+        for key in keys {
             // The record holds keys as `pipeline_key` left them, but a record
             // from a device with other dynamic state is still only a hint.
-            let key = self.pipeline_key(&key);
+            let key = self.pipeline_key(key);
             if key.viewport_count > self.gpu.max_viewports {
                 continue;
             }
             match self.compile(&key, false) {
-                Ok(_) => crate::stats::count(crate::stats::Counter::PipelinesPrewarmed),
+                Ok(_) => {
+                    made += 1;
+                    crate::stats::count(crate::stats::Counter::PipelinesPrewarmed);
+                }
                 Err(reason) => gpu::trace(format!("render prewarm failed: {reason}")),
             }
         }
+        made
     }
 
     /// The Vulkan pipeline a draw under `key` uses, compiled now if no draw
@@ -821,6 +835,11 @@ impl RenderPipeline {
         self.gpu.pipeline_created();
         if at_encode && let Some(warm) = super::warm::Warm::<RenderVariantKey>::get() {
             warm.record(&self.identity, *key);
+        }
+        if at_encode
+            && let (Some(store), Some(id)) = (super::prebuild::Store::get(), self.store_id.get())
+        {
+            store.render_variant(id, key);
         }
         let mut cache = self.variants.lock().expect("render pipeline cache");
         match cache.entry(*key) {

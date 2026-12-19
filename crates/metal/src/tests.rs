@@ -6651,6 +6651,31 @@ fn viewport_counts_share_one_pipeline() {
     assert_eq!(one, three);
 }
 
+/// What a game made is kept, and replayed from the file alone: the states
+/// come back without the game having made them.
+#[test]
+fn kept_pipeline_states_are_made_again_from_the_file() {
+    isolate_metal_fixture!();
+    let scratch =
+        std::env::temp_dir().join(format!("rosemary-prebuild-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    // SAFETY: the isolated child is single threaded until a device exists.
+    unsafe { std::env::set_var("ROSEMARY_SHADER_CACHE", &scratch) };
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let gpu = gpu_of(device).expect("a Vulkan device");
+    resource_draw_pipeline(device);
+    kernel_from_source(device, TEST_KERNEL, "clear");
+    let report = pipeline::prebuild::replay(gpu, 2);
+    assert_eq!(
+        (report.render, report.compute, report.skipped),
+        (1, 1, 0),
+        "{report:?}"
+    );
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
 /// A threadgroup size dispatched once is compiled by the next pipeline state
 /// made from the same function, rather than by its first dispatch.
 #[test]

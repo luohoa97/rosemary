@@ -311,3 +311,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 }
+
+/// What [`prebuild`] made.
+#[derive(Debug, Default)]
+pub struct PrebuildReport {
+    pub render: usize,
+    pub compute: usize,
+    pub variants: usize,
+    pub skipped: usize,
+    pub elapsed: Duration,
+}
+
+/// Compile every pipeline state a game made on an earlier run into this
+/// machine's pipeline cache, so the next launch finds them compiled.
+pub fn prebuild(threads: usize) -> Result<PrebuildReport, String> {
+    let started = Instant::now();
+    crate::bootstrap();
+    let adapters = crate::vulkan::adapters().map_err(str::to_owned)?;
+    let adapter = adapters.first().ok_or("no Vulkan adapter")?;
+    let gpu = adapter.gpu().map_err(str::to_owned)?;
+    let report = crate::pipeline::prebuild::replay(gpu, threads);
+    gpu.save_pipeline_cache();
+    Ok(PrebuildReport {
+        render: report.render,
+        compute: report.compute,
+        variants: report.variants,
+        skipped: report.skipped,
+        elapsed: started.elapsed(),
+    })
+}

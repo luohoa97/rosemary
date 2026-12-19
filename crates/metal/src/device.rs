@@ -143,7 +143,11 @@ pub(super) unsafe extern "C" fn new_compute_pipeline(
             objc::arc::retain(receiver);
             let made = object::make(c"RosemaryMTLComputePipelineState", state);
             // SAFETY: the compute pipeline state just made.
-            unsafe { object::body::<pipeline::ComputePipeline>(made) }.compile_ahead();
+            let state = unsafe { object::body::<pipeline::ComputePipeline>(made) };
+            if let Some(store) = pipeline::prebuild::Store::get() {
+                let _ = state.store_id.set(store.compute(artifact));
+            }
+            state.compile_ahead();
             made
         }
         Err(reason) => fail(&reason),
@@ -196,7 +200,12 @@ pub(super) unsafe extern "C" fn new_render_pipeline(
         Ok(state) => {
             let made = object::make(c"RosemaryMTLRenderPipelineState", state);
             // SAFETY: the render pipeline state just made.
-            unsafe { object::body::<pipeline::RenderPipeline>(made) }.compile_ahead();
+            let state = unsafe { object::body::<pipeline::RenderPipeline>(made) };
+            if let Some(store) = pipeline::prebuild::Store::get() {
+                let id = store.render(vertex, fragment, described, &layouts, &attributes);
+                let _ = state.store_id.set(id);
+            }
+            state.compile_ahead();
             made
         }
         Err(reason) => fail(&reason),

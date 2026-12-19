@@ -15,6 +15,8 @@ pub(crate) struct ComputePipeline {
     identity: super::warm::Identity,
     /// Compiles started when the state was made, which a dispatch waits on.
     ahead: super::ahead::Ahead,
+    /// What the prebuild file names this state by, once it is kept.
+    pub store_id: std::sync::OnceLock<super::prebuild::Id>,
     /// `ROSEMARY_METAL_PROFILE`: what its dispatches are totalled under.
     pub profile_label: Option<std::sync::Arc<str>>,
 }
@@ -39,6 +41,7 @@ impl ComputePipeline {
             variants: Mutex::new(Default::default()),
             identity: super::warm::identity(&entry.words, &entry.name, gpu.driver_uuid()),
             ahead: Default::default(),
+            store_id: Default::default(),
             profile_label: crate::profile::pipeline_label(&[entry]),
         };
         Ok(pipeline)
@@ -68,8 +71,19 @@ impl ComputePipeline {
         let Some(warm) = super::warm::Warm::<[u32; 3]>::get() else {
             return;
         };
+        self.compile_recorded(&warm.variants(&self.identity));
+    }
+
+    pub(crate) fn compile_ahead_now(&self) {
+        self.prewarm();
+    }
+
+    /// Compile `sizes`, which come from a record and so are only hints. The
+    /// number made.
+    pub(crate) fn compile_recorded(&self, sizes: &[[u32; 3]]) -> usize {
         let limits = &self.gpu.limits;
-        for size in warm.variants(&self.identity) {
+        let mut made = 0;
+        for size in sizes {
             let fits = size
                 .iter()
                 .zip(limits.max_compute_work_group_size)
@@ -82,11 +96,15 @@ impl ComputePipeline {
             if !fits {
                 continue;
             }
-            match self.compile(size, false) {
-                Ok(_) => crate::stats::count(crate::stats::Counter::PipelinesPrewarmed),
+            match self.compile(*size, false) {
+                Ok(_) => {
+                    made += 1;
+                    crate::stats::count(crate::stats::Counter::PipelinesPrewarmed);
+                }
                 Err(reason) => gpu::trace(format!("compute prewarm failed: {reason}")),
             }
         }
+        made
     }
 
     /// How many Vulkan pipelines this one has compiled.
@@ -173,6 +191,11 @@ impl ComputePipeline {
         self.gpu.pipeline_created();
         if at_encode && let Some(warm) = super::warm::Warm::<[u32; 3]>::get() {
             warm.record(&self.identity, size);
+        }
+        if at_encode
+            && let (Some(store), Some(id)) = (super::prebuild::Store::get(), self.store_id.get())
+        {
+            store.compute_variant(id, size);
         }
         let mut cache = self.variants.lock().expect("compute pipeline cache");
         match cache.entry(size) {
