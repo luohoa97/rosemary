@@ -95,6 +95,30 @@ static HOLD_GEOMETRY: bool =
 const HOLD_SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
 const HOLD_LIMIT: std::time::Duration = std::time::Duration::from_millis(300);
 
+/// What a held move leaves the window painted as. The old place's need is kept,
+/// but a move that is entering the overscan has just made the window
+/// see-through as its prerequisite (`layout_for`), and clearing that here made
+/// the next turn set it again: a loop of about 5 Hz that never reached the move.
+fn hold_see_through(old_behind_header: bool, entering: bool) -> bool {
+    old_behind_header || entering
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::hold_see_through;
+
+    #[test]
+    fn hold_keeps_the_see_through_an_entering_move_needs() {
+        assert!(hold_see_through(false, true));
+    }
+
+    #[test]
+    fn hold_keeps_the_old_places_see_through_when_leaving() {
+        assert!(hold_see_through(true, false));
+        assert!(!hold_see_through(false, false));
+    }
+}
+
 /// A host window and what is in it. The child is dropped before the window,
 /// which its surface is a child of.
 struct Host {
@@ -839,7 +863,7 @@ fn place(host: &mut Host) -> bool {
             // The window keeps painting for the old place too: a surface
             // still below it needs it see-through, and corners it showed
             // through are still square.
-            host.window.set_see_through(child.behind_header);
+            host.window.set_see_through(hold_see_through(child.behind_header, chosen.see_through));
             host.window.set_square_top(
                 child.behind_header
                     && child
