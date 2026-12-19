@@ -1040,6 +1040,14 @@ fn quit(source: &str) -> ! {
             // SAFETY: ends the process; nothing after it runs.
             unsafe { libc::_exit(0) }
         });
+    // Unmapped before the program's own shutdown, which can take a second.
+    HOSTS.with(|hosts| {
+        if let Ok(hosts) = hosts.try_borrow() {
+            for (_, host) in hosts.iter() {
+                host.window.hide();
+            }
+        }
+    });
     trace!("quit: giving the pointer back");
     crate::host_pointer::exit();
     appkit::application::terminate_from_host()

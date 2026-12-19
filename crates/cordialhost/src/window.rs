@@ -762,6 +762,15 @@ impl HostWindow {
         true
     }
 
+    /// Take the window off the screen now, for a program that is about to
+    /// end: its own shutdown can take a second, which the user otherwise
+    /// watches as a window that ignored the close button.
+    pub fn hide(&self) {
+        // SAFETY: a live window.
+        unsafe { (self.api.gtk_widget_set_visible)(self.window, 0) };
+        self.pump();
+    }
+
     /// Show or hide the header bar as the title bar choice allows.
     pub fn set_fullscreen_chrome(&self, fullscreen: bool) {
         let revealed = self.title_bar.revealed(fullscreen);
