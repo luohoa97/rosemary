@@ -51,6 +51,22 @@ summary. `--no-progress` turns it off; it is never drawn when standard error is
 not a terminal, under `--detach`, or with `TERM=dumb`, and `NO_COLOR` drops
 its colours.
 
+## Translating Metal shaders ahead of time
+
+```sh
+rosemary shaders <app.app or directory>... [--all-adapters] [--threads N]
+rosemary shaders --probe
+```
+
+Translates every `.metallib` and shader pack under the paths to SPIR-V for this machine's GPU and
+stores the result in the shader cache, so a first launch finds its libraries translated instead of
+translating them on the thread that is drawing. Libraries are found by their `MTLB` header, so packs
+that hold many of them work. The cache is keyed by the GPU's profile, so run it on the machine that
+will play, with the same `ROSEMARY_SHADER_CACHE` / `XDG_CACHE_HOME` as the game. Functions with
+function constants are translated again with the program's values when it makes them, and
+`newLibraryWithSource:` source is not covered. `--probe` lists which pipeline-related Vulkan
+extensions each adapter exposes. Only the files named are read.
+
 ## Entering a shell
 
 Rosemary ships a full MiniDarwin base system, including basic utilities like `bash` and `zsh`.
