@@ -146,7 +146,15 @@ type DrawableCache = (std::sync::Mutex<Vec<Cached>>, std::sync::Condvar);
 static CACHE: DrawableCache = (std::sync::Mutex::new(Vec::new()), std::sync::Condvar::new());
 
 /// `-[CAMetalLayer nextDrawable]`.
-pub(crate) unsafe extern "C" fn next_drawable(receiver: Id, _sel: Sel) -> Id {
+pub(crate) unsafe extern "C" fn next_drawable(receiver: Id, sel: Sel) -> Id {
+    let start = crate::stats::timer();
+    // SAFETY: forwards this call's own arguments.
+    let drawable = unsafe { vend_next_drawable(receiver, sel) };
+    crate::stats::finish_timer(crate::stats::Counter::NextDrawableMicros, start);
+    drawable
+}
+
+unsafe fn vend_next_drawable(receiver: Id, _sel: Sel) -> Id {
     let device = send_id(receiver, "device");
     let device = if device.is_null() {
         // SAFETY: called on the Metal framework's own thread.
@@ -472,6 +480,7 @@ fn forget_layer(layer: Id) {
 /// the same drawable is ignored rather than creating two owners of one image.
 pub(crate) fn submit(drawable: Id) -> bool {
     crate::background::pace();
+    note_guest_present();
     let mut cache = CACHE.0.lock().expect("drawable cache");
     let Some(slot) = cache
         .iter_mut()
@@ -481,6 +490,22 @@ pub(crate) fn submit(drawable: Id) -> bool {
         return false;
     };
     slot.submit()
+}
+
+/// The longest the guest went between two presents, as it asked for them: a
+/// long one here with a short one at the window is the guest's own stall.
+fn note_guest_present() {
+    if !crate::stats::enabled() {
+        return;
+    }
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let now = std::time::Instant::now();
+    if let Some(last) = LAST.lock().expect("guest present").replace(now) {
+        crate::stats::peak(
+            crate::stats::Counter::GuestPresentGapPeakMicros,
+            (now - last).as_micros() as u64,
+        );
+    }
 }
 
 #[cfg(test)]
