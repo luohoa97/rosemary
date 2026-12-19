@@ -459,6 +459,7 @@ impl HostWindow {
             // Nothing opaque is claimed for a window with no size yet, and a
             // null region says so.
             let rects = geometry::opaque_bounds(window, (dx, dy))
+                .map(|bounds| geometry::within_surface(bounds, size))
                 .map(|bounds| geometry::corner_safe_rects(bounds, geometry::WINDOW_CORNER_RADIUS))
                 .unwrap_or_default();
             trace!("regions: opaque rects {rects:?} (canvas hole {canvas:?})");
