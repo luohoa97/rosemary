@@ -59,16 +59,20 @@ const PUMP_ITERATIONS: u32 = 32;
 /// shows the window's, is given the window's colour back so that it stays
 /// opaque over the row it hides. `@window_bg_color` and not `var()`, which a
 /// GTK before 4.16 drops as a parse error, leaving the header bar clear.
-/// Square corners: the engine's surface is rectangular and stacked under the
-/// window, so a rounded corner shows it through as a black nub.
+/// While the surface reaches up behind the header bar it is stacked under the
+/// window and a rounded top corner shows it through as a black nub, which a
+/// subsurface cannot be clipped to avoid: the top corners are square then and
+/// the bottom ones stay rounded.
 const BASE_SHEET: &str = ".cordial-engine-host drawingarea { background-color: transparent; } \
      .cordial-engine-host .cordial-visibility-anchor { background-color: #000000; \
      min-height: 1px; } \
      window.cordial-engine-host.cordial-see-through, \
      .cordial-engine-host.cordial-see-through toolbarview { background-color: transparent; } \
      .cordial-engine-host.cordial-see-through headerbar { background-color: @window_bg_color; } \
-     window.cordial-engine-host.csd, window.cordial-engine-host.csd > * , \
-     .cordial-engine-host headerbar { border-radius: 0; }";
+     window.cordial-engine-host.cordial-see-through.csd, \
+     window.cordial-engine-host.cordial-see-through.csd > *, \
+     .cordial-engine-host.cordial-see-through headerbar { border-top-left-radius: 0; \
+     border-top-right-radius: 0; }";
 
 /// The class [`HostWindow::set_see_through`] puts on the window.
 const SEE_THROUGH_CLASS: &std::ffi::CStr = c"cordial-see-through";
