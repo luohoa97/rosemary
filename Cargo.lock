@@ -3259,7 +3259,7 @@ dependencies = [
 
 [[package]]
 name = "servicemanagement"
-version = "0.5.20"
+version = "0.5.26"
 dependencies = [
  "corefoundation",
  "foundation",
