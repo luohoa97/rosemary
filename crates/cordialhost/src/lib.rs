@@ -24,7 +24,7 @@ mod registry;
 mod title;
 pub mod trace;
 
-pub use geometry::{Change, Layout, Rect, Regions, Sizing, layout, regions_due};
+pub use geometry::{Change, Layout, Rect, Regions, Sizing, WINDOW_CORNER_RADIUS, layout, regions_due};
 pub use keys::{Input, scancode_from_gdk};
 pub use quit::QuitMode;
 pub use registry::{Close, HostId, Key, Reaped, Registry, Slot};

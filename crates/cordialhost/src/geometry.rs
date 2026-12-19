@@ -198,6 +198,10 @@ pub struct Layout {
     pub below: bool,
     /// The window paints nothing over the canvas, so a surface below it shows.
     pub see_through: bool,
+    /// The surface reaches into the window's rounded top corners, which it
+    /// would show through as a black nub: they are squared then. A surface
+    /// that stops below the corner zone leaves them rounded.
+    pub square_top: bool,
 }
 
 /// Lay the game's surface out over `canvas`.
@@ -248,6 +252,7 @@ pub fn layout(
         overscan,
         below: dialog_up || behind_header,
         see_through: behind_header,
+        square_top: behind_header && canvas.y - overscan < WINDOW_CORNER_RADIUS,
     }
 }
 
@@ -540,9 +545,18 @@ mod tests {
                 surface: canvas,
                 overscan: 0,
                 below: false,
-                see_through: false
+                see_through: false,
+                square_top: false
             }
         );
+    }
+
+    #[test]
+    fn overscan_stopping_below_the_corners_keeps_them_rounded() {
+        let tall = layout(r(0, 47, 1280, 720), 28, true, false, false);
+        assert!(tall.see_through && !tall.square_top);
+        let compact = layout(r(0, 30, 1280, 720), 28, true, false, false);
+        assert!(compact.see_through && compact.square_top);
     }
 
     #[test]

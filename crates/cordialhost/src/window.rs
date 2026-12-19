@@ -69,10 +69,13 @@ const BASE_SHEET: &str = ".cordial-engine-host drawingarea { background-color: t
      window.cordial-engine-host.cordial-see-through, \
      .cordial-engine-host.cordial-see-through toolbarview { background-color: transparent; } \
      .cordial-engine-host.cordial-see-through headerbar { background-color: @window_bg_color; } \
-     window.cordial-engine-host.cordial-see-through.csd, \
-     window.cordial-engine-host.cordial-see-through.csd > *, \
-     .cordial-engine-host.cordial-see-through headerbar { border-top-left-radius: 0; \
+     window.cordial-engine-host.cordial-square-top.csd, \
+     window.cordial-engine-host.cordial-square-top.csd > *, \
+     .cordial-engine-host.cordial-square-top headerbar { border-top-left-radius: 0; \
      border-top-right-radius: 0; }";
+
+/// The class [`HostWindow::set_square_top`] puts on the window.
+const SQUARE_TOP_CLASS: &std::ffi::CStr = c"cordial-square-top";
 
 /// The class [`HostWindow::set_see_through`] puts on the window.
 const SEE_THROUGH_CLASS: &std::ffi::CStr = c"cordial-see-through";
@@ -138,6 +141,7 @@ pub struct HostWindow {
     fullscreen: Cell<bool>,
     /// Whether the window is see-through, as last set.
     see_through: Cell<bool>,
+    square_top: Cell<bool>,
     /// What GTK's callbacks fill and [`Self::take_input`] empties. Boxed so
     /// that GTK's callbacks have an address that does not move with `Self`.
     keyboard: *mut Keyboard,
@@ -339,6 +343,7 @@ impl HostWindow {
             title_bar,
             fullscreen: Cell::new(false),
             see_through: Cell::new(false),
+            square_top: Cell::new(false),
             keyboard,
         };
         host.wait_until_mapped(Duration::from_secs(5))?;
@@ -744,6 +749,23 @@ impl HostWindow {
     /// full-screen state last seen say.
     pub fn header_revealed(&self) -> bool {
         self.title_bar.revealed(self.fullscreen.get())
+    }
+
+    /// Square the window's top corners, or round them again. Only for a
+    /// surface that reaches into the corner zone: see `Layout::square_top`.
+    pub fn set_square_top(&self, on: bool) {
+        if self.square_top.replace(on) == on {
+            return;
+        }
+        // SAFETY: a live window and a static class name, which GTK copies.
+        unsafe {
+            match on {
+                true => (self.api.gtk_widget_add_css_class)(self.window, SQUARE_TOP_CLASS.as_ptr()),
+                false => {
+                    (self.api.gtk_widget_remove_css_class)(self.window, SQUARE_TOP_CLASS.as_ptr())
+                }
+            }
+        }
     }
 
     /// Paint nothing over the canvas, for a game surface stacked below the
