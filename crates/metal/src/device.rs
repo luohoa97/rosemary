@@ -145,7 +145,9 @@ pub(super) unsafe extern "C" fn new_compute_pipeline(
             // SAFETY: the compute pipeline state just made.
             let state = unsafe { object::body::<pipeline::ComputePipeline>(made) };
             if let Some(store) = pipeline::prebuild::Store::get() {
-                let _ = state.store_id.set(store.compute(artifact));
+                let id = store.compute(artifact);
+                pipeline::prebuild::game_asked(&id);
+                let _ = state.store_id.set(id);
             }
             state.compile_ahead();
             made
@@ -203,6 +205,7 @@ pub(super) unsafe extern "C" fn new_render_pipeline(
             let state = unsafe { object::body::<pipeline::RenderPipeline>(made) };
             if let Some(store) = pipeline::prebuild::Store::get() {
                 let id = store.render(vertex, fragment, described, &layouts, &attributes);
+                pipeline::prebuild::game_asked(&id);
                 let _ = state.store_id.set(id);
             }
             state.compile_ahead();
