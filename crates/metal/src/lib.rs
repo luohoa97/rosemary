@@ -1,5 +1,6 @@
 #![allow(non_snake_case)]
 
+pub mod bundle_shaders;
 mod capture;
 mod compile;
 mod completion;
