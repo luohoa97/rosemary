@@ -1390,7 +1390,14 @@ fn did_close(id: usize) {
         return;
     };
     const SELECTOR: &str = "webViewDidClose:";
-    if engine::responds(view.ui, SELECTOR) {
+    let answers = engine::responds(view.ui, SELECTOR);
+    if engine::tracing() {
+        eprintln!(
+            "rosemary: webkit: view {id}: closed; the UI delegate {} {SELECTOR}",
+            if answers { "answers" } else { "does not answer" }
+        );
+    }
+    if answers {
         // SAFETY: the delegate answers the selector, `void (id, SEL, id)`.
         unsafe { send!(view.ui, "webViewDidClose:", view.object => Id; ()) };
     }
