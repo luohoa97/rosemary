@@ -53,6 +53,10 @@ const CANVAS_SIZE: (i32, i32) = (1280, 720);
 struct Child {
     sdl: sdl3::Window,
     subsurface: Subsurface,
+    /// A window-coloured surface under the game's, so the strip a resize
+    /// drag leaves uncovered is not the desktop. `None` where the compositor
+    /// lacks the protocols for it.
+    backing: Option<cordialhost::Backing>,
     /// Where the SDL window was last put and how big it was last told to be,
     /// `None` until it has been: the canvas, and the overscan above it.
     placed: Option<Rect>,
@@ -382,6 +386,10 @@ fn stack(host: &mut Host) -> bool {
     // subsurface of and which outlives it.
     let changed = unsafe { child.subsurface.place(parent, !below) };
     if changed {
+        if let Some(backing) = child.backing.as_ref() {
+            // SAFETY: the game's own surface, which the backing was made below.
+            unsafe { backing.restack(child.surface as *mut std::ffi::c_void) };
+        }
         trace!(
             "stack: canvas {} the host window (dialog_up={} overscan={})",
             if below { "below" } else { "above" },
@@ -628,9 +636,22 @@ fn attach(host: &mut Host, sdl: sdl3::Window) -> bool {
          dropping the old child {:?}",
         host.child.as_ref().map(|old| old.sdl)
     );
+    // SAFETY: the same three live surfaces; the backing is dropped with the
+    // child, before any of them.
+    let backing = host.window.window_background().and_then(|colour| {
+        let at = host.window.canvas_rect()?;
+        match unsafe { cordialhost::Backing::new(display, parent, child, at, colour) } {
+            Ok(backing) => Some(backing),
+            Err(why) => {
+                eprintln!("rosemary: host: no backing under the game ({why})");
+                None
+            }
+        }
+    });
     host.child = Some(Child {
         sdl,
         subsurface,
+        backing,
         placed: None,
         overscan: 0,
         behind_header: false,
@@ -785,6 +806,12 @@ fn place(host: &mut Host) -> bool {
     if change.moved || first {
         trace!("place: position {},{} (first={first})", rect.x, rect.y);
         child.subsurface.set_position(rect.x, rect.y);
+        host.window.queue_commit();
+        commit = true;
+    }
+    if let (Some(backing), Some(colour)) = (child.backing.as_mut(), host.window.window_background())
+        && backing.update(canvas, colour)
+    {
         host.window.queue_commit();
         commit = true;
     }

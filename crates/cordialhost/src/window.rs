@@ -259,7 +259,9 @@ impl HostWindow {
             // Clamped to the smallest monitor, as Cordial's Android window is:
             // the compositor picks the output after the window exists.
             let (width, height) = match smallest_monitor(api) {
-                Some(monitor) => cordial_window_policy::fit_within((width, height + chrome), monitor),
+                Some(monitor) => {
+                    cordial_window_policy::fit_within((width, height + chrome), monitor)
+                }
                 None => (width, height + chrome),
             };
             (api.gtk_window_set_default_size)(window, width, height);
@@ -416,6 +418,34 @@ impl HostWindow {
         Rect::from_bounds((bounds.x, bounds.y, bounds.width, bounds.height), (dx, dy))
     }
 
+    /// The stock window background, light or dark as the theme is, as 32-bit
+    /// channels for a single-pixel buffer. `None` when the theme names none.
+    pub fn window_background(&self) -> Option<[u32; 3]> {
+        let mut colour = crate::gtk::GdkRgba {
+            red: 0.0,
+            green: 0.0,
+            blue: 0.0,
+            alpha: 0.0,
+        };
+        // SAFETY: a live widget, a NUL-terminated name and a colour to fill.
+        let found = unsafe {
+            let context = (self.api.gtk_widget_get_style_context)(self.window);
+            (self.api.gtk_style_context_lookup_color)(
+                context,
+                c"window_bg_color".as_ptr(),
+                &mut colour,
+            )
+        };
+        let channel = |v: f32| (v.clamp(0.0, 1.0) as f64 * u32::MAX as f64) as u32;
+        (found != 0).then(|| {
+            [
+                channel(colour.red),
+                channel(colour.green),
+                channel(colour.blue),
+            ]
+        })
+    }
+
     /// The sizes the regions are made from: the surface and the window widget.
     /// Either can change with the canvas unmoved (a drag below the widget's
     /// minimum width), which left the opaque region sized for a wider window
@@ -467,8 +497,7 @@ impl HostWindow {
             trace!(
                 "regions: surface {}x{} canvas {canvas:?} dialog_up={dialog_up} \
                  input rects {rects:?}",
-                size.0,
-                size.1
+                size.0, size.1
             );
             let input = self.region(&rects);
             (api.gdk_surface_set_input_region)(surface, input);
@@ -608,7 +637,10 @@ impl HostWindow {
             )
         };
         if keyboard.active.replace(now) != now {
-            trace!("is_active -> {now} (input method focus {})", if now { "in" } else { "out" });
+            trace!(
+                "is_active -> {now} (input method focus {})",
+                if now { "in" } else { "out" }
+            );
             // SAFETY: a live context.
             unsafe {
                 match now {
@@ -724,10 +756,7 @@ impl HostWindow {
             // queues a redraw from idle, once the change has been handled;
             // so does this. The window is held until the idle runs, so a
             // window closed in between is not drawn after it is freed.
-            (self.api.g_idle_add)(
-                redraw_once as Ptr,
-                (self.api.g_object_ref)(self.window),
-            );
+            (self.api.g_idle_add)(redraw_once as Ptr, (self.api.g_object_ref)(self.window));
         };
     }
 }
@@ -832,7 +861,9 @@ impl Keyboard {
         };
         let mut heard = self.heard.borrow_mut();
         if taken && down && texts.is_empty() {
-            trace!("key keycode={keycode} swallowed: the input method took it and committed nothing");
+            trace!(
+                "key keycode={keycode} swallowed: the input method took it and committed nothing"
+            );
         }
         if !(taken && down && texts.is_empty()) {
             heard.push(Input::Key {
@@ -865,7 +896,9 @@ unsafe extern "C" fn key_pressed(
         // quitting. F11 is Cordial's fullscreen toggle on every runtime. Both
         // are kept from the game, press and release, and the host acts.
         match cordial_window_policy::host_chord(keyval, state) {
-            Some(cordial_window_policy::HostChord::Quit) if crate::QuitMode::current() == crate::QuitMode::Host => {
+            Some(cordial_window_policy::HostChord::Quit)
+                if crate::QuitMode::current() == crate::QuitMode::Host =>
+            {
                 trace!("key keyval={keyval:#x} state={state:#x} kept from the game: ctrl+q quits");
                 keyboard.swallowed.set(Some(keycode));
                 QUIT_REQUESTED.store(true, Ordering::Release);
@@ -919,7 +952,11 @@ unsafe extern "C" fn commit(_context: Ptr, text: *const c_char, data: Ptr) {
     keyboard.commits.set(keyboard.commits.get() + 1);
     trace!(
         "commit {text:?} ({})",
-        if keyboard.committed.borrow().is_some() { "for a key" } else { "unprompted" }
+        if keyboard.committed.borrow().is_some() {
+            "for a key"
+        } else {
+            "unprompted"
+        }
     );
     match keyboard.committed.borrow_mut().as_mut() {
         Some(texts) => texts.push(text),

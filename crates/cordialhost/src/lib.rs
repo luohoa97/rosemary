@@ -31,6 +31,8 @@ pub use registry::{Close, HostId, Key, Reaped, Registry, Slot};
 pub use title::{APP_ID, TITLE_BAR_ENV, TITLE_ENV, TitleBar, window_title};
 
 #[cfg(target_os = "linux")]
+mod backing;
+#[cfg(target_os = "linux")]
 mod dl;
 #[cfg(target_os = "linux")]
 mod gtk;
@@ -41,6 +43,8 @@ mod wayland;
 #[cfg(target_os = "linux")]
 mod window;
 
+#[cfg(target_os = "linux")]
+pub use backing::Backing;
 #[cfg(target_os = "linux")]
 pub use pointer::PointerCapture;
 #[cfg(target_os = "linux")]
