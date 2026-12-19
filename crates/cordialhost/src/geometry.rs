@@ -238,6 +238,42 @@ pub fn layout(
     }
 }
 
+/// What the host's input and opaque regions were last written for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Regions {
+    pub canvas: Rect,
+    pub dialog_up: bool,
+    /// The game's surface is below the host's, so the host's input region is
+    /// what decides whether the pointer over the canvas reaches the game.
+    pub below: bool,
+    /// GTK's frame counter for the window when they were written.
+    pub frame: i64,
+}
+
+/// Whether the regions want writing again, given what they were last written
+/// for.
+///
+/// Not only when the canvas or a dialog changes. GTK sets an input region of
+/// its own, the whole window less its shadow, when it lays the toplevel out,
+/// and a layout need not move the canvas; with the game's surface below the
+/// window, that region over the canvas hands the pointer to the window. After
+/// leaving full screen on 0.5.21 no pointer event reached the game again,
+/// though keys did: INFERRED to be GTK's region outliving the last one written
+/// here (`Subsurface::set_parent_input_region` has the rest). So while the
+/// surface is below they are written again after every frame GTK draws, and
+/// once more when it goes below, which moves nothing. Above the window the
+/// game's surface takes the pointer over the canvas whatever the window's
+/// region says, and a frame is no cue.
+pub fn regions_due(last: Option<Regions>, now: Regions) -> bool {
+    let Some(last) = last else {
+        return true;
+    };
+    last.canvas != now.canvas
+        || last.dialog_up != now.dialog_up
+        || last.below != now.below
+        || (now.below && last.frame != now.frame)
+}
+
 /// The parts of the surface that take input as the host's own: everything
 /// outside the canvas, so a click on the canvas goes to the game's subsurface
 /// and one on the header bar to GTK. `modal` (a dialog over the canvas) gives
@@ -525,6 +561,39 @@ mod tests {
         // Full screen with a dialog up: below, and not see-through.
         let l = layout(canvas, 28, false, true, true);
         assert_eq!((l.surface.y, l.below, l.see_through), (-28, true, false));
+    }
+
+    #[test]
+    fn the_regions_are_written_again_after_every_frame_while_below() {
+        let canvas = r(28, 75, 1280, 720);
+        let at = |below, frame| Regions {
+            canvas,
+            dialog_up: false,
+            below,
+            frame,
+        };
+        assert!(regions_due(None, at(false, 0)));
+        // Above the window, a frame alone is no cue.
+        assert!(!regions_due(Some(at(false, 3)), at(false, 3)));
+        assert!(!regions_due(Some(at(false, 3)), at(false, 9)));
+        // Going below with the canvas where it was: the leave-full-screen
+        // case, where the last canvas change came before the restack.
+        assert!(regions_due(Some(at(false, 9)), at(true, 9)));
+        // Below, and GTK has drawn since: it may have laid the window out
+        // and set its own region over the canvas.
+        assert!(regions_due(Some(at(true, 9)), at(true, 10)));
+        assert!(!regions_due(Some(at(true, 10)), at(true, 10)));
+        // The canvas or a dialog changing is a cue either way.
+        let moved = Regions {
+            canvas: r(0, 47, 1280, 720),
+            ..at(false, 10)
+        };
+        assert!(regions_due(Some(at(false, 10)), moved));
+        let dialog = Regions {
+            dialog_up: true,
+            ..at(false, 10)
+        };
+        assert!(regions_due(Some(at(false, 10)), dialog));
     }
 
     #[test]
