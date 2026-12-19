@@ -232,14 +232,13 @@ pub fn choose_toplevel(chosen: &str, desktop: &str, session: &str, hyprland: boo
     cordial_window_policy::lock_on_toplevel(chosen, desktop, session, hyprland)
 }
 
-/// Whether a locked camera gets the compositor's accelerated deltas. As
-/// Cordial's: accelerated unless `ROSEMARY_POINTER_ACCEL` (or
-/// `CORDIAL_POINTER_ACCEL`) is `unlocked`, which picks the raw pair.
+/// Whether a locked camera gets the compositor's accelerated deltas. The
+/// decision is Cordial's own, shared with its Android runtime.
 fn accelerated() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let raw = |name: &str| std::env::var(name).as_deref() == Ok("unlocked");
-        !(raw("ROSEMARY_POINTER_ACCEL") || raw("CORDIAL_POINTER_ACCEL"))
+        let word = std::env::var("CORDIAL_POINTER_ACCEL").or_else(|_| std::env::var("ROSEMARY_POINTER_ACCEL"));
+        cordial_window_policy::camera_is_accelerated(word.ok().as_deref())
     })
 }
 
@@ -542,10 +541,7 @@ unsafe extern "C" fn on_relative_motion(
     dx_unaccel: i32,
     dy_unaccel: i32,
 ) {
-    let (dx, dy) = match accelerated() {
-        true => (dx, dy),
-        false => (dx_unaccel, dy_unaccel),
-    };
+    let (dx, dy) = cordial_window_policy::camera_motion(accelerated(), (dx, dy), (dx_unaccel, dy_unaccel));
     machine(|m| m.motion(from_fixed(dx), from_fixed(dy)));
 }
 

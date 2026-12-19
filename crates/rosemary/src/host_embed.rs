@@ -835,6 +835,18 @@ fn place(host: &mut Host) -> bool {
     commit
 }
 
+use cordialhost::{THROTTLED_PRESENT_INTERVAL_MS, Throttle};
+
+/// The slowdown policy itself is Cordial's, shared with its Android runtime.
+const BACKGROUND_PRESENT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(THROTTLED_PRESENT_INTERVAL_MS);
+
+fn apply_background_throttle(host: &Host, active: bool) {
+    static POLICY: std::sync::OnceLock<Throttle> = std::sync::OnceLock::new();
+    let policy = *POLICY.get_or_init(|| Throttle::parse(std::env::var("CORDIAL_THROTTLE").ok().as_deref()));
+    let slow = policy.applies(active, host.window.is_hidden());
+    metal::background::set_background_interval(slow.then_some(BACKGROUND_PRESENT_INTERVAL));
+}
+
 /// Give the game's window the keyboard the host has, and what is typed at it.
 ///
 /// The compositor sends the keyboard to the host's toplevel, never to the
@@ -844,6 +856,7 @@ fn place(host: &mut Host) -> bool {
 /// (a compositor that focuses subsurfaces), which would type everything twice.
 fn forward_keyboard(host: &mut Host) {
     let active = host.window.is_active();
+    apply_background_throttle(host, active);
     let input = host.window.take_input();
     if trace_on() {
         summarise(host, active, input.len());

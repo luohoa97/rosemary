@@ -47,3 +47,6 @@ pub use pointer::PointerCapture;
 pub use wayland::Subsurface;
 #[cfg(target_os = "linux")]
 pub use window::{HostWindow, KeyStats};
+
+/// Cordial's shared background-slowdown policy, re-exported for the runtime.
+pub use cordial_window_policy::{THROTTLED_PRESENT_INTERVAL_MS, Throttle};

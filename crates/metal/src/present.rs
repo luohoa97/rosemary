@@ -471,6 +471,7 @@ fn forget_layer(layer: Id) {
 /// Transfer a vended slot to a command buffer. A duplicate presentation of
 /// the same drawable is ignored rather than creating two owners of one image.
 pub(crate) fn submit(drawable: Id) -> bool {
+    crate::background::pace();
     let mut cache = CACHE.0.lock().expect("drawable cache");
     let Some(slot) = cache
         .iter_mut()
