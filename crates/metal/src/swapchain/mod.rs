@@ -6057,6 +6057,34 @@ unsafe fn keep_top_left(
             z: 1,
         },
     ];
+    // EXPERIMENT: stretch the old frame over the whole new image instead of
+    // leaving a black L, for comparing on a real display.
+    #[static_init::dynamic]
+    static SCALE: bool = std::env::var("ROSEMARY_RESIZE_SNAPSHOT").as_deref() == Ok("scale");
+    if *SCALE {
+        let corner = |image: &GpuImage| {
+            [
+                vk::Offset3D { x: 0, y: 0, z: 0 },
+                vk::Offset3D {
+                    x: image.width.max(1) as i32,
+                    y: image.height.max(1) as i32,
+                    z: 1,
+                },
+            ]
+        };
+        unsafe {
+            blit(
+                device,
+                command_buffer,
+                old.image,
+                corner(old),
+                new.image,
+                vk::ImageLayout::GENERAL,
+                corner(new),
+            );
+        }
+        return;
+    }
     unsafe {
         device.cmd_clear_color_image(
             command_buffer,
