@@ -1392,26 +1392,6 @@ fn did_close(id: usize) {
     const SELECTOR: &str = "webViewDidClose:";
     let answers = engine::responds(view.ui, SELECTOR);
     if engine::tracing() {
-        // Which close-shaped hooks the guest has at all, so one run says
-        // where a close has to be delivered if `webViewDidClose:` is not it.
-        for (role, object) in [
-            ("UI delegate", view.ui),
-            ("navigation delegate", view.navigation),
-            ("web view", view.object),
-        ] {
-            for candidate in [
-                "webViewDidClose:",
-                "close",
-                "dismiss",
-                "webViewClose:",
-                "closeWebView",
-                "removeFromSuperview",
-            ] {
-                if engine::responds(object, candidate) {
-                    eprintln!("rosemary: webkit: view {id}: the {role} answers {candidate}");
-                }
-            }
-        }
         eprintln!(
             "rosemary: webkit: view {id}: closed; the UI delegate {} {SELECTOR}",
             if answers {
