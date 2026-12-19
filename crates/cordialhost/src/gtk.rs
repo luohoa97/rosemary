@@ -69,6 +69,10 @@ api! {
     gtk_init_check: fn() -> c_int;
     gdk_set_allowed_backends: fn(*const c_char);
     gdk_display_get_default: fn() -> Ptr;
+    gdk_display_get_monitors: fn(Ptr) -> Ptr;
+    gdk_monitor_get_geometry: fn(Ptr, *mut CairoRectInt);
+    g_list_model_get_n_items: fn(Ptr) -> u32;
+    g_list_model_get_item: fn(Ptr, u32) -> Ptr;
     gdk_surface_get_display: fn(Ptr) -> Ptr;
     gdk_wayland_display_get_wl_display: fn(Ptr) -> Ptr;
     gdk_wayland_surface_get_wl_surface: fn(Ptr) -> Ptr;

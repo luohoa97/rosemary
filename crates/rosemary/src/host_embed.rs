@@ -171,6 +171,7 @@ fn enable() {
         command_key,
     });
     appkit::event::add_pump_hook(pump);
+    appkit::event::add_modal_presentation_hook(follow_canvas);
     crate::host_pointer::install();
     webkit::host::install(webkit::host::Host {
         parent: web_view_parent,
@@ -784,7 +785,11 @@ fn place(host: &mut Host) -> bool {
     // not move the canvas. Sent when either differs, and committed with it.
     // The canvas and not the taller surface: the hidden row is behind the
     // header bar, whose input is the host's.
-    let regions = (canvas, DIALOG_UP.get());
+    // A toplevel pointer lock (KWin, Hyprland) activates only inside the
+    // surface's input region, so it keeps the canvas in it as Cordial's
+    // Android window does; the game's subsurface still takes its own clicks.
+    let claims = cordialhost::pointer::claims_whole_window(DIALOG_UP.get());
+    let regions = (canvas, claims);
     if child.regions != Some(regions) {
         trace!(
             "regions refresh: canvas {canvas:?} dialog_up={} (was {:?})",
@@ -1000,6 +1005,30 @@ fn pump() {
     if let Some(source) = pump_hosts() {
         quit(source);
     }
+}
+
+/// Keep the canvas over its window while the game waits inside a call and so
+/// cannot reach `pump`: the wait for a drawable is where a game spends a frame
+/// that the swapchain has to be rebuilt in, and a drag only moved the canvas
+/// when the wait ended. Geometry only; input, closing and the pointer wait for
+/// the turn proper.
+fn follow_canvas() {
+    HOSTS.with(|hosts| {
+        let Ok(mut hosts) = hosts.try_borrow_mut() else {
+            return;
+        };
+        let Some((_, first)) = hosts.first() else {
+            return;
+        };
+        first.window.pump();
+        for (_, host) in hosts.iter_mut() {
+            let placed = place(host);
+            let stacked = stack(host);
+            if placed || stacked {
+                commit_parent(host);
+            }
+        }
+    });
 }
 
 /// The turn itself; what to quit for, if the user quit.

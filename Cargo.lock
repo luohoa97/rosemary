@@ -767,7 +767,7 @@ dependencies = [
 [[package]]
 name = "cordial-window-policy"
 version = "0.1.0"
-source = "git+https://github.com/luohoa97/cordial?rev=c22ee79dc211109ee458e7a45c9d5a3f265a3896#c22ee79dc211109ee458e7a45c9d5a3f265a3896"
+source = "git+https://github.com/luohoa97/cordial?rev=8b6d76311e85fa5ecc41f68aef29288f8a441737#8b6d76311e85fa5ecc41f68aef29288f8a441737"
 
 [[package]]
 name = "cordialhost"
