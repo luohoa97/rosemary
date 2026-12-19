@@ -3006,6 +3006,7 @@ dependencies = [
  "sdl3",
  "security",
  "server",
+ "servicemanagement",
  "sha2 0.11.0",
  "starnix",
  "static_init",
@@ -3254,6 +3255,15 @@ version = "0.5.26"
 dependencies = [
  "libc",
  "starnix",
+]
+
+[[package]]
+name = "servicemanagement"
+version = "0.5.20"
+dependencies = [
+ "corefoundation",
+ "foundation",
+ "objc",
 ]
 
 [[package]]
