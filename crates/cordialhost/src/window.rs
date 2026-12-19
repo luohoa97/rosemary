@@ -416,6 +416,29 @@ impl HostWindow {
         Rect::from_bounds((bounds.x, bounds.y, bounds.width, bounds.height), (dx, dy))
     }
 
+    /// The sizes the regions are made from: the surface and the window widget.
+    /// Either can change with the canvas unmoved (a drag below the widget's
+    /// minimum width), which left the opaque region sized for a wider window
+    /// and claimed the shadow beside it. Zero before the window is realised.
+    pub fn region_sizes(&self) -> ((i32, i32), (i32, i32)) {
+        let Some(surface) = self.surface() else {
+            return ((0, 0), (0, 0));
+        };
+        // SAFETY: a live surface and toplevel.
+        unsafe {
+            (
+                (
+                    (self.api.gdk_surface_get_width)(surface),
+                    (self.api.gdk_surface_get_height)(surface),
+                ),
+                (
+                    (self.api.gtk_widget_get_width)(self.window),
+                    (self.api.gtk_widget_get_height)(self.window),
+                ),
+            )
+        }
+    }
+
     /// Tell the compositor which parts of the surface take input as the host's
     /// and which it may treat as opaque. Called with every placement, since
     /// both follow the canvas, the window size and whether a dialog is up.

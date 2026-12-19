@@ -62,7 +62,7 @@ struct Child {
     /// Whether SDL has taken the size.
     sizing: Sizing,
     /// What the opaque and input regions were last made for.
-    regions: Option<(Rect, bool)>,
+    regions: Option<(Rect, bool, ((i32, i32), (i32, i32)))>,
     /// Whether the window has been told it has the keyboard. A window made
     /// by a remake starts without, and is told on the next turn.
     focused: bool,
@@ -789,7 +789,7 @@ fn place(host: &mut Host) -> bool {
     // surface's input region, so it keeps the canvas in it as Cordial's
     // Android window does; the game's subsurface still takes its own clicks.
     let claims = cordialhost::pointer::claims_whole_window(DIALOG_UP.get());
-    let regions = (canvas, claims);
+    let regions = (canvas, claims, host.window.region_sizes());
     if child.regions != Some(regions) {
         trace!(
             "regions refresh: canvas {canvas:?} dialog_up={} (was {:?})",
