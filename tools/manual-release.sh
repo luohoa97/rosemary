@@ -37,8 +37,9 @@ src=$(git rev-parse --show-toplevel)
 mkdir -p "$work/inputs" "$OUT"
 
 wt=$work/wt-$tag
-git -C "$src" worktree remove --force "$wt" 2>/dev/null || true
-git -C "$src" worktree add --detach "$wt" "$ref"
+# A plain clone, not a worktree: nix cannot read a worktree's git objects.
+rm -rf "$wt"; git clone -q --no-hardlinks "$src" "$wt"
+git -C "$wt" checkout -q --detach "$(git -C "$src" rev-parse "$ref")"
 commit=$(git -C "$wt" rev-parse HEAD)
 
 # 1. flake inputs by git, at the locked revisions
@@ -82,9 +83,11 @@ version=${nv:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$wt/Cargo.toml" | head -n1)
 name=Rosemary-$version-x86_64
 cp -L "$work/result-$tag" "$OUT/$name.AppImage"; chmod u+w "$OUT"/*
 h=$(mktemp -d); trap 'rm -rf "$h"' EXIT
-out=$(HOME=$h ROSEMARY_PREFIX_SETUP=none APPIMAGE_EXTRACT_AND_RUN=1 "$OUT/$name.AppImage" run /nonexistent 2>&1 || true)
+# Run a copy from $h: $OUT may be a mount that drops the exec bit.
+cp "$OUT/$name.AppImage" "$h/run.AppImage"; chmod +x "$h/run.AppImage"
+out=$(HOME=$h ROSEMARY_PREFIX_SETUP=none APPIMAGE_EXTRACT_AND_RUN=1 "$h/run.AppImage" run /nonexistent 2>&1 || true)
 grep -q "No such file" <<<"$out" || { echo "smoke test failed:"; echo "$out"; exit 1; }
-(cd "$h" && APPIMAGE_EXTRACT_AND_RUN=1 "$OUT/$name.AppImage" --appimage-extract share/doc/rosemary/SOURCES.yaml >/dev/null)
+(cd "$h" && APPIMAGE_EXTRACT_AND_RUN=1 "$h/run.AppImage" --appimage-extract share/doc/rosemary/SOURCES.yaml >/dev/null)
 cp "$h/squashfs-root/share/doc/rosemary/SOURCES.yaml" "$OUT/$name.SOURCES.yaml"
 
 # 4. provenance: an UNSIGNED in-toto/SLSA statement. Cordial checks that the
