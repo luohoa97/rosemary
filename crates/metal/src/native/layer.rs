@@ -582,6 +582,7 @@ pub(super) unsafe extern "C" fn present_drawable_after_minimum_duration(
 }
 
 fn with_present_drawable(receiver: Id, guest: Id, present: impl FnOnce(HostId, HostId)) {
+    crate::background::pace();
     if !object::is_kind(guest, c"RosemaryNativeCAMetalDrawable") {
         gpu::trace("native Metal presentDrawable requires a native drawable".to_string());
         return;

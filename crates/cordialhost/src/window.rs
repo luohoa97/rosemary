@@ -607,6 +607,19 @@ impl HostWindow {
         self.fullscreen.get()
     }
 
+    /// Whether nobody can see the window: minimised, or `suspended`, which is
+    /// what a compositor reports for one on another workspace or fully covered.
+    pub fn is_hidden(&self) -> bool {
+        /// `GDK_TOPLEVEL_STATE_MINIMIZED` and `GDK_TOPLEVEL_STATE_SUSPENDED`.
+        const HIDDEN: c_int = 1 | (1 << 16);
+        // SAFETY: a live window; its surface is a `GdkToplevel`, and null
+        // before the window is mapped.
+        unsafe {
+            let surface = (self.api.gtk_native_get_surface)(self.window);
+            !surface.is_null() && (self.api.gdk_toplevel_get_state)(surface) & HIDDEN != 0
+        }
+    }
+
     /// The window's `GtkWidget`, which a dialog is presented over. Valid for as
     /// long as this window is, and for GTK's thread only.
     pub fn widget(&self) -> *mut c_void {

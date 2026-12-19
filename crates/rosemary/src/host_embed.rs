@@ -810,6 +810,66 @@ fn place(host: &mut Host) -> bool {
     commit
 }
 
+/// When the game is held to a slow frame rate in the background, from
+/// `CORDIAL_THROTTLE` as Cordial's own runtime reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Throttle {
+    /// Only when nobody can see the window. The default.
+    Visible,
+    /// Whenever the window lacks the keyboard.
+    Unfocused,
+    Off,
+}
+
+impl Throttle {
+    fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("unfocused") => Throttle::Unfocused,
+            Some("off") => Throttle::Off,
+            _ => Throttle::Visible,
+        }
+    }
+
+    fn applies(self, active: bool, hidden: bool) -> bool {
+        match self {
+            Throttle::Visible => hidden,
+            Throttle::Unfocused => !active,
+            Throttle::Off => false,
+        }
+    }
+}
+
+/// About ten presents a second: enough that the game stays alive and its
+/// connection does not time out, little enough to save the power.
+const BACKGROUND_PRESENT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+fn apply_background_throttle(host: &Host, active: bool) {
+    static POLICY: std::sync::OnceLock<Throttle> = std::sync::OnceLock::new();
+    let policy = *POLICY.get_or_init(|| Throttle::parse(std::env::var("CORDIAL_THROTTLE").ok().as_deref()));
+    let slow = policy.applies(active, host.window.is_hidden());
+    metal::background::set_background_interval(slow.then_some(BACKGROUND_PRESENT_INTERVAL));
+}
+
+#[cfg(test)]
+mod throttle_tests {
+    use super::Throttle;
+
+    #[test]
+    fn each_policy_throttles_in_its_own_case() {
+        assert!(Throttle::Visible.applies(true, true) && !Throttle::Visible.applies(false, false));
+        assert!(Throttle::Unfocused.applies(false, false) && !Throttle::Unfocused.applies(true, true));
+        assert!(!Throttle::Off.applies(false, true));
+    }
+
+    #[test]
+    fn an_unknown_word_is_the_default() {
+        assert_eq!(Throttle::parse(None), Throttle::Visible);
+        assert_eq!(Throttle::parse(Some("sometimes")), Throttle::Visible);
+        assert_eq!(Throttle::parse(Some("unfocused")), Throttle::Unfocused);
+        assert_eq!(Throttle::parse(Some("off")), Throttle::Off);
+    }
+}
+
 /// Give the game's window the keyboard the host has, and what is typed at it.
 ///
 /// The compositor sends the keyboard to the host's toplevel, never to the
@@ -819,6 +879,7 @@ fn place(host: &mut Host) -> bool {
 /// (a compositor that focuses subsurfaces), which would type everything twice.
 fn forward_keyboard(host: &mut Host) {
     let active = host.window.is_active();
+    apply_background_throttle(host, active);
     let input = host.window.take_input();
     if trace_on() {
         summarise(host, active, input.len());
