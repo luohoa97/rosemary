@@ -359,12 +359,14 @@ pub(crate) fn start(gpu: &'static crate::gpu::Gpu) {
     if !gpu.pipeline_cache_cold() || Store::get().is_none() {
         return;
     }
-    // Two threads: the game is loading beside them and needs the cores too.
+    // Few threads at low priority: the game is loading beside them, and an
+    // integrated GPU's driver compiles on the same cores.
+    let threads = (std::thread::available_parallelism().map_or(1, |n| n.get()) / 4).clamp(1, 2);
     let spawned = std::thread::Builder::new()
         .name("metal:prebuild".to_owned())
         .spawn(move || {
             let started = std::time::Instant::now();
-            let report = replay(gpu, 2);
+            let report = run_with(gpu, threads, true);
             crate::gpu::trace(format!(
                 "pipeline prebuild: {} render, {} compute states, {} variants, {} skipped, {:.1}s",
                 report.render,
@@ -392,14 +394,33 @@ pub struct Report {
 /// Make every kept pipeline state on `threads` workers and drop it again, so
 /// the driver has compiled each into the device's pipeline cache.
 pub(crate) fn replay(gpu: &'static crate::gpu::Gpu, threads: usize) -> Report {
+    run_with(gpu, threads, false)
+}
+
+fn run_with(gpu: &'static crate::gpu::Gpu, threads: usize, low_priority: bool) -> Report {
     let Some(store) = Store::get() else {
         return Report::default();
     };
     let file = std::fs::read(&store.path).unwrap_or_default();
-    run(gpu, &file, threads)
+    run(gpu, &file, threads, low_priority)
 }
 
-fn run(gpu: &'static crate::gpu::Gpu, file: &[u8], threads: usize) -> Report {
+/// Lower the calling thread's priority, where the host lets a thread have its own.
+fn lower_priority() {
+    #[cfg(target_os = "linux")]
+    {
+        /// Nice value of a replay thread: behind the game's, ahead of idle.
+        const REPLAY_NICE: libc::c_int = 10;
+        // SAFETY: `gettid` and `setpriority` take no pointers; failure leaves
+        // the priority as it was.
+        unsafe {
+            let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+            libc::setpriority(libc::PRIO_PROCESS, tid, REPLAY_NICE);
+        }
+    }
+}
+
+fn run(gpu: &'static crate::gpu::Gpu, file: &[u8], threads: usize, low_priority: bool) -> Report {
     let mut shaders: HashMap<Id, EntryArtifact> = HashMap::new();
     let mut render = Vec::new();
     let mut compute = Vec::new();
@@ -447,6 +468,9 @@ fn run(gpu: &'static crate::gpu::Gpu, file: &[u8], threads: usize) -> Report {
     std::thread::scope(|scope| {
         for _ in 0..threads.max(1) {
             scope.spawn(|| {
+                if low_priority {
+                    lower_priority();
+                }
                 loop {
                     let index = next.fetch_add(1, Ordering::Relaxed);
                     if index >= total {
