@@ -63,8 +63,9 @@ stores the result in the shader cache, so a first launch finds its libraries tra
 translating them on the thread that is drawing. Libraries are found by their `MTLB` header, so packs
 that hold many of them work. The cache is keyed by the GPU's profile, so run it on the machine that
 will play, with the same `ROSEMARY_SHADER_CACHE` / `XDG_CACHE_HOME` as the game. Functions with
-function constants are translated again with the program's values when it makes them, and
-`newLibraryWithSource:` source is not covered. `--probe` lists which pipeline-related Vulkan
+function constants are translated again with the program's values when it makes them. A `.shaders`
+file of Metal source is translated as if passed unchanged to `newLibraryWithSource:` with no macros;
+a program that passes anything else misses the cache and translates at use (INFERRED, not observed). `--probe` lists which pipeline-related Vulkan
 extensions each adapter exposes. Only the files named are read.
 
 ## Entering a shell

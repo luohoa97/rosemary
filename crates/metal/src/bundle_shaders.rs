@@ -24,7 +24,7 @@ const HEADER_SIZE: usize = 0x58;
 /// Files this large are not a shader pack.
 const FILE_LIMIT: u64 = 1 << 30;
 /// File extensions which can hold a library.
-const EXTENSIONS: [&str; 2] = ["metallib", "pack"];
+const EXTENSIONS: [&str; 3] = ["metallib", "pack", "shaders"];
 
 /// What a run did.
 #[derive(Debug, Default)]
@@ -40,6 +40,11 @@ pub struct Report {
     /// with the guest's values when a function is made and cannot be done
     /// ahead.
     pub specialized: usize,
+    /// Metal source files translated, which the program compiles with
+    /// `newLibraryWithSource:`. INFERRED: they are keyed as an empty macro
+    /// list and the file's own text, which is what a program passing its
+    /// source unchanged and no macros asks for; one that differs misses.
+    pub sources: usize,
     pub elapsed: Duration,
     /// Cache activity during the run.
     pub cache: metal_translate::cache::Stats,
@@ -100,6 +105,13 @@ pub fn carve(file: &[u8]) -> Vec<&[u8]> {
         at = start + length;
     }
     libraries
+}
+
+/// `file` as Metal source, if it is text which includes the Metal standard
+/// library. A shader pack is not.
+fn metal_source(file: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(file).ok()?;
+    text.contains("<metal_stdlib>").then_some(text)
 }
 
 /// Every file under `paths` which can hold libraries.
@@ -169,11 +181,22 @@ pub fn translate(
         .flat_map(|file| carve(file))
         .collect::<Vec<_>>();
     report.libraries = libraries.len();
+    let passes = metal_translate::PassPipeline::from_env();
+    for source in contents.iter().filter_map(|file| metal_source(file)) {
+        for target in &targets {
+            match metal_translate::MslSource::load_cached(source, &[], target, passes) {
+                Ok(_) => report.sources += 1,
+                Err(error) => {
+                    report.failed += 1;
+                    report.reasons.push(error.to_string());
+                }
+            }
+        }
+    }
     let total = libraries.len() * targets.len();
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
     let results = std::sync::Mutex::new(Report::default());
-    let passes = metal_translate::PassPipeline::from_env();
     std::thread::scope(|scope| {
         for _ in 0..threads.max(1) {
             scope.spawn(|| {
@@ -202,9 +225,9 @@ pub fn translate(
     metal_translate::cache::flush();
     let shared = results.into_inner().unwrap_or_else(|e| e.into_inner());
     report.modules = shared.modules;
-    report.failed = shared.failed;
     report.specialized = shared.specialized;
-    report.reasons = shared.reasons;
+    report.failed += shared.failed;
+    report.reasons.extend(shared.reasons);
     report.cache = metal_translate::cache::stats();
     report.elapsed = started.elapsed();
     Ok(report)
@@ -252,12 +275,25 @@ mod tests {
     }
 
     #[test]
+    fn metal_source_is_text_with_the_standard_library() {
+        assert!(metal_source(b"#include <metal_stdlib>\nkernel void f() {}").is_some());
+        assert!(metal_source(b"MTLB\0\xff").is_none());
+        assert!(metal_source(b"int main() {}").is_none());
+    }
+
+    #[test]
     fn only_shader_file_extensions_are_searched() {
         let directory =
             std::env::temp_dir().join(format!("rosemary-shader-find-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(directory.join("nested")).expect("a directory");
-        for name in ["a.metallib", "nested/b.pack", "c.txt", "nested/d.png"] {
+        for name in [
+            "a.metallib",
+            "nested/b.pack",
+            "e.shaders",
+            "c.txt",
+            "nested/d.png",
+        ] {
             std::fs::write(directory.join(name), b"x").expect("a file");
         }
         let found = find_files(std::slice::from_ref(&directory))
@@ -266,7 +302,11 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             found,
-            vec![PathBuf::from("a.metallib"), PathBuf::from("nested/b.pack")]
+            vec![
+                PathBuf::from("a.metallib"),
+                PathBuf::from("e.shaders"),
+                PathBuf::from("nested/b.pack")
+            ]
         );
         let _ = std::fs::remove_dir_all(&directory);
     }

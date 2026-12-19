@@ -48,10 +48,11 @@ pub(crate) fn command(args: impl Iterator<Item = OsString>) -> ExitCode {
     match result {
         Ok(report) => {
             println!(
-                "{} files, {} libraries, {} modules: {} failed, {} with function constants (translated at use); {:.1}s; cache {} hits, {} misses, {} writes, {} errors",
+                "{} files, {} libraries, {} modules, {} source files: {} failed, {} with function constants (translated at use); {:.1}s; cache {} hits, {} misses, {} writes, {} errors",
                 report.files,
                 report.libraries,
                 report.modules,
+                report.sources,
                 report.failed,
                 report.specialized,
                 report.elapsed.as_secs_f64(),
