@@ -19,6 +19,8 @@ use objc::sel::Sel;
 pub const STATUS_NOT_REGISTERED: i64 = 0;
 /// `SMAppServiceStatusEnabled`.
 pub const STATUS_ENABLED: i64 = 1;
+/// `SMAppServiceStatusNotFound`.
+pub const STATUS_NOT_FOUND: i64 = 3;
 
 /// What a change is announced as: `rosemary-login-item: <enabled|disabled> <id>`.
 pub const NOTICE: &str = "rosemary-login-item:";
@@ -66,6 +68,32 @@ pub fn bootstrap() {
             objc::sel::get("loginItemServiceWithIdentifier:"),
             login_item_service as *const std::ffi::c_void,
             c"@24@0:8@16",
+        );
+        // The rest of the class methods Apple documents. A class this crate
+        // defines must answer every selector a program can send it: an
+        // unrecognized selector aborts the guest, and the Player sends
+        // `mainAppService` at startup.
+        class.metaclass().replace_method(
+            objc::sel::get("mainAppService"),
+            main_app_service as *const std::ffi::c_void,
+            c"@16@0:8",
+        );
+        for name in ["agentServiceWithPlistName:", "daemonServiceWithPlistName:"] {
+            class.metaclass().replace_method(
+                objc::sel::get(name),
+                login_item_service as *const std::ffi::c_void,
+                c"@24@0:8@16",
+            );
+        }
+        class.metaclass().replace_method(
+            objc::sel::get("statusForLegacyURL:"),
+            status_for_legacy as *const std::ffi::c_void,
+            c"q24@0:8@16",
+        );
+        class.metaclass().replace_method(
+            objc::sel::get("openSystemSettingsLoginItems"),
+            open_settings as *const std::ffi::c_void,
+            c"v16@0:8",
         );
         class.replace_method(
             objc::sel::get("registerAndReturnError:"),
@@ -129,6 +157,28 @@ fn change(service: Id, enabled: bool) -> i8 {
     eprintln!("{NOTICE} {word} {identifier}");
     1
 }
+
+/// `+[SMAppService mainAppService]`: the running application, by its bundle
+/// identifier.
+unsafe extern "C" fn main_app_service(class: Id, sel: Sel) -> Id {
+    let identifier = foundation::bundle::main()
+        .and_then(|b| b.identifier().map(str::to_string))
+        .unwrap_or_else(|| "main".to_string());
+    let name = foundation::string::from_str(&identifier);
+    // SAFETY: forwarding to the factory above with a fresh NSString.
+    unsafe { login_item_service(class, sel, name) }
+}
+
+/// `+[SMAppService statusForLegacyURL:]`
+///
+/// FIXME (ACCURACY): legacy `SMLoginItemSetEnabled` items are not tracked, so
+/// every one is not found.
+unsafe extern "C" fn status_for_legacy(_class: Id, _sel: Sel, _url: Id) -> i64 {
+    STATUS_NOT_FOUND
+}
+
+/// `+[SMAppService openSystemSettingsLoginItems]`: there is no such pane here.
+unsafe extern "C" fn open_settings(_class: Id, _sel: Sel) {}
 
 /// `-[SMAppService registerAndReturnError:]`
 ///
@@ -253,5 +303,27 @@ mod tests {
             assert_eq!(status(service, sel), STATUS_NOT_REGISTERED);
         }
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Every selector Roblox's Player references on the class, found in its
+    /// strings, plus the rest of Apple's public surface for it. A missing one
+    /// aborts the guest at startup, which a build once shipped.
+    #[test]
+    fn every_selector_a_program_can_send_the_class_is_answered() {
+        bootstrap();
+        let class = objc::class::lookup(c"SMAppService").unwrap();
+        for name in [
+            "mainAppService",
+            "loginItemServiceWithIdentifier:",
+            "agentServiceWithPlistName:",
+            "daemonServiceWithPlistName:",
+            "statusForLegacyURL:",
+            "openSystemSettingsLoginItems",
+        ] {
+            assert!(class.metaclass().method(objc::sel::get(name)).is_some(), "+{name}");
+        }
+        for name in ["registerAndReturnError:", "unregisterAndReturnError:", "status"] {
+            assert!(class.method(objc::sel::get(name)).is_some(), "-{name}");
+        }
     }
 }
