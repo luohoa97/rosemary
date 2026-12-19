@@ -511,11 +511,21 @@ impl HostWindow {
                 (api.gtk_widget_get_height)(self.window),
             );
             // Nothing opaque is claimed for a window with no size yet, and a
-            // null region says so.
-            let rects = geometry::opaque_bounds(window, (dx, dy))
-                .map(|bounds| geometry::within_surface(bounds, size))
-                .map(|bounds| geometry::corner_safe_rects(bounds, geometry::WINDOW_CORNER_RADIUS))
-                .unwrap_or_default();
+            // null region says so. Nor while the window is see-through, as
+            // GTK does not: GDK sends the last region again with each
+            // configure, so on a shrinking drag the compositor was given one
+            // sized for the previous, wider window, and its overhang over the
+            // shadow showed as a black strip. Blending is all that is lost.
+            let rects = if self.see_through.get() {
+                Vec::new()
+            } else {
+                geometry::opaque_bounds(window, (dx, dy))
+                    .map(|bounds| geometry::within_surface(bounds, size))
+                    .map(|bounds| {
+                        geometry::corner_safe_rects(bounds, geometry::WINDOW_CORNER_RADIUS)
+                    })
+                    .unwrap_or_default()
+            };
             trace!("regions: opaque rects {rects:?} (canvas hole {canvas:?})");
             if rects.is_empty() {
                 (api.gdk_surface_set_opaque_region)(surface, std::ptr::null_mut());
