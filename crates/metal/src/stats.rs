@@ -83,16 +83,35 @@ counters!(
     HandlerQueueMicros = "completion_handler_queue_micros",
     HandlerQueuePeakMicros = "completion_handler_queue_micros_peak",
     HandlerRunMicros = "completion_handler_run_micros",
+    NextDrawableMicros = "next_drawable_micros",
+    GuestPresentGapPeakMicros = "guest_present_gap_micros_peak",
 );
 
 #[allow(clippy::declare_interior_mutable_const)]
 const ZERO: AtomicU64 = AtomicU64::new(0);
 static VALUES: [AtomicU64; COUNTERS] = [ZERO; COUNTERS];
+/// Running sums that `tick` never resets, so a frame spike can be blamed on
+/// what was counted since the frame before it.
+static TOTALS: [AtomicU64; COUNTERS] = [ZERO; COUNTERS];
+
+fn env_on(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|value| value != "0")
+}
+
+/// `ROSEMARY_METAL_FRAMETRACE`: per-second frame-time percentiles, and one
+/// line per late frame naming what the counters did while it was late.
+#[inline(always)]
+pub fn frame_trace() -> bool {
+    #[dynamic]
+    static ON: bool = env_on("ROSEMARY_METAL_FRAMETRACE");
+
+    *ON
+}
 
 #[inline(always)]
 pub fn enabled() -> bool {
     #[dynamic]
-    static ON: bool = std::env::var_os("ROSEMARY_METAL_STATS").is_some_and(|value| value != "0");
+    static ON: bool = env_on("ROSEMARY_METAL_STATS") || env_on("ROSEMARY_METAL_FRAMETRACE");
 
     *ON
 }
@@ -100,6 +119,9 @@ pub fn enabled() -> bool {
 pub fn add(counter: Counter, amount: u64) {
     if enabled() {
         VALUES[counter as usize].fetch_add(amount, Ordering::Relaxed);
+        if frame_trace() {
+            TOTALS[counter as usize].fetch_add(amount, Ordering::Relaxed);
+        }
     }
 }
 
@@ -112,6 +134,86 @@ pub fn peak(counter: Counter, amount: u64) {
     if enabled() {
         VALUES[counter as usize].fetch_max(amount, Ordering::Relaxed);
     }
+}
+
+/// Late-frame bookkeeping: gaps this interval, and a smoothed typical gap.
+struct Pacing {
+    last: Option<Instant>,
+    typical_micros: f64,
+    gaps: Vec<u64>,
+    seen: [u64; COUNTERS],
+}
+
+static PACING: std::sync::Mutex<Pacing> = std::sync::Mutex::new(Pacing {
+    last: None,
+    typical_micros: 0.0,
+    gaps: Vec::new(),
+    seen: [0; COUNTERS],
+});
+
+/// A gap is late when it is well past the recent typical one, and past what a
+/// 60 Hz display can excuse.
+const LATE_FACTOR: f64 = 1.5;
+const LATE_FLOOR_MICROS: u64 = 20_000;
+/// Gaps longer than this are a pause (loading, a hidden window), not a hitch,
+/// and would drag the typical gap up if they were averaged in.
+const PAUSE_MICROS: u64 = 1_000_000;
+
+fn trace_frame(now: Instant) {
+    let mut pacing = PACING.lock().expect("pacing");
+    let Some(last) = pacing.last.replace(now) else {
+        return;
+    };
+    let gap = (now - last).as_micros() as u64;
+    pacing.gaps.push(gap);
+    let late = pacing.typical_micros > 0.0
+        && gap > LATE_FLOOR_MICROS
+        && gap as f64 > pacing.typical_micros * LATE_FACTOR;
+    if gap < PAUSE_MICROS {
+        pacing.typical_micros = match pacing.typical_micros {
+            0.0 => gap as f64,
+            typical => typical * 0.95 + gap as f64 * 0.05,
+        };
+    }
+    let mut causes = Vec::new();
+    for (index, name) in NAMES.iter().enumerate() {
+        let total = TOTALS[index].load(Ordering::Relaxed);
+        let delta = total - std::mem::replace(&mut pacing.seen[index], total);
+        if late && delta != 0 && !name.contains("_peak") {
+            causes.push(format!("{name}+{delta}"));
+        }
+    }
+    if late {
+        eprintln!(
+            "rosemary: Metal: late frame gap={:.1}ms typical={:.1}ms since={}",
+            gap as f64 / 1000.0,
+            pacing.typical_micros / 1000.0,
+            causes.join(" "),
+        );
+    }
+}
+
+/// Percentiles of this interval's frame gaps, then forget them.
+fn report_pacing(seconds: f64) {
+    let mut pacing = PACING.lock().expect("pacing");
+    let mut gaps = std::mem::take(&mut pacing.gaps);
+    if gaps.is_empty() {
+        return;
+    }
+    gaps.sort_unstable();
+    let at = |fraction: f64| gaps[((gaps.len() - 1) as f64 * fraction) as usize] as f64 / 1000.0;
+    let over = |millis: u64| gaps.iter().filter(|&&gap| gap > millis * 1000).count();
+    eprintln!(
+        "rosemary: Metal: frame times fps={:.1} p50={:.1}ms p95={:.1}ms p99={:.1}ms max={:.1}ms over20ms={} over33ms={} over50ms={}",
+        gaps.len() as f64 / seconds,
+        at(0.5),
+        at(0.95),
+        at(0.99),
+        at(1.0),
+        over(20),
+        over(33),
+        over(50),
+    );
 }
 
 /// Time `body`, adding its duration in microseconds to `counter`.
@@ -161,6 +263,9 @@ pub fn frame() {
     }
     static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
     let now = Instant::now();
+    if frame_trace() {
+        trace_frame(now);
+    }
     let last = LAST.lock().expect("frame time").replace(now);
     if let Some(last) = last {
         peak(Counter::FrameGapPeakMicros, (now - last).as_micros() as u64);
@@ -208,6 +313,9 @@ pub fn tick() {
         .collect::<Vec<_>>()
         .join(" ");
     eprintln!("rosemary: Metal: stats {line}");
+    if frame_trace() {
+        report_pacing(seconds);
+    }
     report_memory();
     report_shader_cache();
 }
