@@ -492,13 +492,29 @@ fn single_layer_fast_path_requires_an_owned_opaque_full_window() {
 }
 
 #[test]
-fn mailbox_presentation_is_preferred_when_available() {
+fn display_sync_selects_fifo_and_its_absence_immediate_only_where_offered() {
+    if std::env::var_os("ROSEMARY_METAL_PRESENTATION_MODE").is_some() {
+        return;
+    }
+    let all = [
+        vk::PresentModeKHR::FIFO,
+        vk::PresentModeKHR::MAILBOX,
+        vk::PresentModeKHR::IMMEDIATE,
+    ];
+    assert_eq!(choose_present_mode(&all, true), vk::PresentModeKHR::FIFO);
     assert_eq!(
-        choose_present_mode(&[vk::PresentModeKHR::FIFO, vk::PresentModeKHR::MAILBOX]),
-        vk::PresentModeKHR::MAILBOX
+        choose_present_mode(&all, false),
+        vk::PresentModeKHR::IMMEDIATE
     );
     assert_eq!(
-        choose_present_mode(&[vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::FIFO]),
+        choose_present_mode(
+            &[vk::PresentModeKHR::FIFO, vk::PresentModeKHR::MAILBOX],
+            false
+        ),
+        vk::PresentModeKHR::FIFO
+    );
+    assert_eq!(
+        choose_present_mode(&[vk::PresentModeKHR::FIFO], false),
         vk::PresentModeKHR::FIFO
     );
 }

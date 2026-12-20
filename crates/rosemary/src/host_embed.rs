@@ -79,6 +79,44 @@ struct Child {
     /// a fullscreen change); the subsurface is on the old one until it is
     /// attached again.
     surface: usize,
+    /// `ROSEMARY_HOLD_GEOMETRY`: when a move was first held back, and when the
+    /// engine's buffer first had the size asked for.
+    held_since: Option<std::time::Instant>,
+    settled_since: Option<std::time::Instant>,
+}
+
+/// `ROSEMARY_HOLD_GEOMETRY=0` turns off: a change of overscan, which moves
+/// the game's surface, waits until the engine has drawn at the new size for `HOLD_SETTLE`, or
+/// `HOLD_LIMIT` passes, so the engine's first frames after a layout change
+/// (drawn for the old one) are shown where they were drawn for.
+#[static_init::dynamic]
+static HOLD_GEOMETRY: bool =
+    std::env::var("ROSEMARY_HOLD_GEOMETRY").as_deref() != Ok("0");
+const HOLD_SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
+const HOLD_LIMIT: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// What a held move leaves the window painted as. The old place's need is kept,
+/// but a move that is entering the overscan has just made the window
+/// see-through as its prerequisite (`layout_for`), and clearing that here made
+/// the next turn set it again: a loop of about 5 Hz that never reached the move.
+fn hold_see_through(old_behind_header: bool, entering: bool) -> bool {
+    old_behind_header || entering
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::hold_see_through;
+
+    #[test]
+    fn hold_keeps_the_see_through_an_entering_move_needs() {
+        assert!(hold_see_through(false, true));
+    }
+
+    #[test]
+    fn hold_keeps_the_old_places_see_through_when_leaving() {
+        assert!(hold_see_through(true, false));
+        assert!(!hold_see_through(false, false));
+    }
 }
 
 /// A host window and what is in it. The child is dropped before the window,
@@ -653,6 +691,8 @@ fn attach(host: &mut Host, sdl: sdl3::Window) -> bool {
         subsurface,
         backing,
         placed: None,
+        held_since: None,
+        settled_since: None,
         overscan: 0,
         behind_header: false,
         sizing: Sizing::default(),
@@ -744,6 +784,7 @@ fn layout_for(host: &Host, child: &Child, canvas: Rect) -> Layout {
     if !chosen.see_through && !held {
         host.window.set_see_through(false);
     }
+    host.window.set_square_top(chosen.square_top);
     if chosen.overscan != child.overscan || held {
         trace!(
             "overscan: {} -> {} (guest asks {requested}, header revealed={revealed}, \
@@ -789,6 +830,7 @@ fn place(host: &mut Host) -> bool {
     let Some(child) = host.child.as_ref() else {
         // Nothing below the window to show through it any more.
         host.window.set_see_through(false);
+        host.window.set_square_top(false);
         return false;
     };
     let Some(canvas) = host.window.canvas_rect() else {
@@ -800,7 +842,40 @@ fn place(host: &mut Host) -> bool {
     };
     let rect = chosen.surface;
     let first = child.placed.is_none();
-    let change = rect.change_from(child.placed);
+    let mut change = rect.change_from(child.placed);
+    let mut hold = false;
+    if *HOLD_GEOMETRY && change.moved && !first && chosen.overscan != child.overscan {
+        let now = std::time::Instant::now();
+        let held = *child.held_since.get_or_insert(now);
+        let engine = sdl3::video::window_size_in_pixels(child.sdl);
+        if engine == Some((rect.width, rect.height)) {
+            child.settled_since.get_or_insert(now);
+        } else {
+            child.settled_since = None;
+        }
+        hold = now.duration_since(held) < HOLD_LIMIT
+            && child
+                .settled_since
+                .is_none_or(|since| now.duration_since(since) < HOLD_SETTLE);
+        if hold {
+            trace!("place: holding move to {},{} (engine {engine:?})", rect.x, rect.y);
+            change.moved = false;
+            // The window keeps painting for the old place too: a surface
+            // still below it needs it see-through, and corners it showed
+            // through are still square.
+            host.window.set_see_through(hold_see_through(child.behind_header, chosen.see_through));
+            host.window.set_square_top(
+                child.behind_header
+                    && child
+                        .placed
+                        .is_some_and(|old| old.y < cordialhost::WINDOW_CORNER_RADIUS),
+            );
+        }
+    }
+    if !hold {
+        child.held_since = None;
+        child.settled_since = None;
+    }
     let _commits = sdl3::compositor::guard();
     let mut commit = false;
     if change.moved || first {
@@ -815,9 +890,14 @@ fn place(host: &mut Host) -> bool {
         host.window.queue_commit();
         commit = true;
     }
-    child.placed = Some(rect);
-    child.overscan = chosen.overscan;
-    child.behind_header = chosen.see_through;
+    // A held move keeps the stacking that went with the old place too: a
+    // surface still up behind the header bar must stay below it, or the game
+    // is drawn over the header for the frames of the hold.
+    if !hold {
+        child.placed = Some(rect);
+        child.overscan = chosen.overscan;
+        child.behind_header = chosen.see_through;
+    }
     // The regions follow the canvas and whether a dialog is up, which does
     // not move the canvas, and are written again behind GTK while the canvas
     // is below the window (`cordialhost::regions_due`). The input region goes
@@ -1040,6 +1120,14 @@ fn quit(source: &str) -> ! {
             // SAFETY: ends the process; nothing after it runs.
             unsafe { libc::_exit(0) }
         });
+    // Unmapped before the program's own shutdown, which can take a second.
+    HOSTS.with(|hosts| {
+        if let Ok(hosts) = hosts.try_borrow() {
+            for (_, host) in hosts.iter() {
+                host.window.hide();
+            }
+        }
+    });
     trace!("quit: giving the pointer back");
     crate::host_pointer::exit();
     appkit::application::terminate_from_host()

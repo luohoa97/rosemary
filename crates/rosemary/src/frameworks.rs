@@ -410,6 +410,23 @@ static FRAMEWORKS: &[Framework] = &[
         },
     },
     Framework {
+        leaf: "ServiceManagement",
+        version: 'A',
+        umbrellas: &[],
+        provide: None,
+        data: Some(servicemanagement::data_symbols),
+        symbol: None,
+        links: Links {
+            reexports: &[],
+            dependencies: &[
+                framework!("Foundation"),
+                framework!("CoreFoundation"),
+                LIBOBJC,
+                LIBSYSTEM,
+            ],
+        },
+    },
+    Framework {
         leaf: "AVFoundation",
         version: 'A',
         umbrellas: &[],

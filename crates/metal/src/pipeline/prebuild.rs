@@ -51,6 +51,37 @@ const TAG_COMPUTE_VARIANT: u8 = 5;
 /// The name of a record: the hash of its tag and payload.
 pub(crate) type Id = [u8; ID_SIZE];
 
+/// Where each kept state is in the replay: false while a worker compiles it,
+/// true once done. Only so the game's own request for one can be told apart
+/// as a hit, a duplicate of work in flight, or a state the replay never had.
+static PHASES: LazyLock<Mutex<HashMap<Id, bool>>> = LazyLock::new(Default::default);
+static ASKED_DONE: AtomicUsize = AtomicUsize::new(0);
+static ASKED_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+static ASKED_UNKNOWN: AtomicUsize = AtomicUsize::new(0);
+
+/// The game made the state `id` itself.
+pub(crate) fn game_asked(id: &Id) {
+    let phase = PHASES.lock().unwrap_or_else(|e| e.into_inner()).get(id).copied();
+    let (counter, what) = match phase {
+        Some(true) => (&ASKED_DONE, "already replayed"),
+        Some(false) => (&ASKED_IN_FLIGHT, "compiled twice: replay has it in flight"),
+        None => (&ASKED_UNKNOWN, "not in the replay"),
+    };
+    let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    if phase == Some(false) {
+        crate::gpu::trace(format!("pipeline prebuild: game asked for a state {what} (#{n})"));
+    }
+}
+
+fn asked_summary() -> String {
+    format!(
+        "game asked: {} replayed, {} in flight (duplicates), {} not in replay",
+        ASKED_DONE.load(Ordering::Relaxed),
+        ASKED_IN_FLIGHT.load(Ordering::Relaxed),
+        ASKED_UNKNOWN.load(Ordering::Relaxed)
+    )
+}
+
 fn id_of(tag: u8, payload: &[u8]) -> Id {
     let mut hasher = Sha256::new();
     hasher.update([tag]);
@@ -368,13 +399,15 @@ pub(crate) fn start(gpu: &'static crate::gpu::Gpu) {
             let started = std::time::Instant::now();
             let report = run_with(gpu, threads, true);
             crate::gpu::trace(format!(
-                "pipeline prebuild: {} render, {} compute states, {} variants, {} skipped, {:.1}s",
+                "pipeline prebuild: {} render, {} compute states, {} variants, {} skipped, {:.1}s; {}",
                 report.render,
                 report.compute,
                 report.variants,
                 report.skipped,
-                started.elapsed().as_secs_f64()
+                started.elapsed().as_secs_f64(),
+                asked_summary()
             ));
+            crate::gpu::milestone("pipeline prebuild finished");
         });
     if let Err(error) = spawned {
         crate::gpu::trace(format!("pipeline prebuild: no thread: {error}"));
@@ -476,6 +509,12 @@ fn run(gpu: &'static crate::gpu::Gpu, file: &[u8], threads: usize, low_priority:
                     if index >= total {
                         return;
                     }
+                    let key = if index < render.len() {
+                        render[index].0
+                    } else {
+                        compute[index - render.len()].0
+                    };
+                    PHASES.lock().unwrap_or_else(|e| e.into_inner()).insert(key, false);
                     let outcome = if index < render.len() {
                         let (id, record) = &render[index];
                         make_render(
@@ -493,6 +532,7 @@ fn run(gpu: &'static crate::gpu::Gpu, file: &[u8], threads: usize, low_priority:
                             compute_variants.get(id).map_or(&[][..], Vec::as_slice),
                         )
                     };
+                    PHASES.lock().unwrap_or_else(|e| e.into_inner()).insert(key, true);
                     let mut made = made.lock().unwrap_or_else(|e| e.into_inner());
                     match outcome {
                         Some((variants, is_render)) => {

@@ -69,10 +69,13 @@ const BASE_SHEET: &str = ".cordial-engine-host drawingarea { background-color: t
      window.cordial-engine-host.cordial-see-through, \
      .cordial-engine-host.cordial-see-through toolbarview { background-color: transparent; } \
      .cordial-engine-host.cordial-see-through headerbar { background-color: @window_bg_color; } \
-     window.cordial-engine-host.cordial-see-through.csd, \
-     window.cordial-engine-host.cordial-see-through.csd > *, \
-     .cordial-engine-host.cordial-see-through headerbar { border-top-left-radius: 0; \
+     window.cordial-engine-host.cordial-square-top.csd, \
+     window.cordial-engine-host.cordial-square-top.csd > *, \
+     .cordial-engine-host.cordial-square-top headerbar { border-top-left-radius: 0; \
      border-top-right-radius: 0; }";
+
+/// The class [`HostWindow::set_square_top`] puts on the window.
+const SQUARE_TOP_CLASS: &std::ffi::CStr = c"cordial-square-top";
 
 /// The class [`HostWindow::set_see_through`] puts on the window.
 const SEE_THROUGH_CLASS: &std::ffi::CStr = c"cordial-see-through";
@@ -138,6 +141,7 @@ pub struct HostWindow {
     fullscreen: Cell<bool>,
     /// Whether the window is see-through, as last set.
     see_through: Cell<bool>,
+    square_top: Cell<bool>,
     /// What GTK's callbacks fill and [`Self::take_input`] empties. Boxed so
     /// that GTK's callbacks have an address that does not move with `Self`.
     keyboard: *mut Keyboard,
@@ -339,6 +343,7 @@ impl HostWindow {
             title_bar,
             fullscreen: Cell::new(false),
             see_through: Cell::new(false),
+            square_top: Cell::new(false),
             keyboard,
         };
         host.wait_until_mapped(Duration::from_secs(5))?;
@@ -526,7 +531,15 @@ impl HostWindow {
                     })
                     .unwrap_or_default()
             };
-            trace!("regions: opaque rects {rects:?} (canvas hole {canvas:?})");
+            // GdkToplevelState: 0x2 maximized, 0x4 fullscreen, 0x10 focused,
+            // 0x20 tiled (and its four edges); a tiled or maximized toplevel
+            // loses its rounded corners.
+            let state = (api.gdk_toplevel_get_state)(surface);
+            trace!(
+                "regions: opaque rects {rects:?} (canvas hole {canvas:?}) \
+                 see_through={} toplevel_state={state:#x} window {window:?} surface {size:?}",
+                self.see_through.get()
+            );
             if rects.is_empty() {
                 (api.gdk_surface_set_opaque_region)(surface, std::ptr::null_mut());
             } else {
@@ -738,6 +751,23 @@ impl HostWindow {
         self.title_bar.revealed(self.fullscreen.get())
     }
 
+    /// Square the window's top corners, or round them again. Only for a
+    /// surface that reaches into the corner zone: see `Layout::square_top`.
+    pub fn set_square_top(&self, on: bool) {
+        if self.square_top.replace(on) == on {
+            return;
+        }
+        // SAFETY: a live window and a static class name, which GTK copies.
+        unsafe {
+            match on {
+                true => (self.api.gtk_widget_add_css_class)(self.window, SQUARE_TOP_CLASS.as_ptr()),
+                false => {
+                    (self.api.gtk_widget_remove_css_class)(self.window, SQUARE_TOP_CLASS.as_ptr())
+                }
+            }
+        }
+    }
+
     /// Paint nothing over the canvas, for a game surface stacked below the
     /// window, or paint the theme's background again. The header bar stays
     /// opaque either way. True when that was a change, which shows with the
@@ -760,6 +790,15 @@ impl HostWindow {
         }
         trace!("see-through -> {on}");
         true
+    }
+
+    /// Take the window off the screen now, for a program that is about to
+    /// end: its own shutdown can take a second, which the user otherwise
+    /// watches as a window that ignored the close button.
+    pub fn hide(&self) {
+        // SAFETY: a live window.
+        unsafe { (self.api.gtk_widget_set_visible)(self.window, 0) };
+        self.pump();
     }
 
     /// Show or hide the header bar as the title bar choice allows.

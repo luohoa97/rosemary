@@ -75,6 +75,9 @@ pub fn trace_once(message: impl std::fmt::Display) {
 /// the same in a game's own log, so each first dispatch, draw and present says
 /// so once.
 pub fn milestone(what: &'static str) {
+    #[dynamic]
+    static START: std::time::Instant = std::time::Instant::now();
+
     use std::sync::Mutex;
     static SEEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
     if !tracing() {
@@ -83,6 +86,9 @@ pub fn milestone(what: &'static str) {
     let mut seen = SEEN.lock().expect("milestone list");
     if !seen.contains(&what) {
         seen.push(what);
-        eprintln!("rosemary: Metal: first {what}");
+        eprintln!(
+            "rosemary: Metal: first {what} at {:.2}s",
+            START.elapsed().as_secs_f64()
+        );
     }
 }

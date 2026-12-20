@@ -17,11 +17,18 @@ pub(super) fn choose_format(formats: &[vk::SurfaceFormatKHR]) -> Option<vk::Surf
         .or_else(|| formats.first().copied())
 }
 
-/// Prefer low-latency, tear-free presentation where the surface supports it.
+/// The mode a layer's `displaySyncEnabled` asks for, unless
+/// `ROSEMARY_METAL_PRESENTATION_MODE` names one.
 ///
-/// `FIFO` is required by Vulkan, so it is the safe fallback even if a broken
-/// implementation returns an empty list.
-pub(super) fn choose_present_mode(modes: &[vk::PresentModeKHR]) -> vk::PresentModeKHR {
+/// Synced presentation is `FIFO`, which Vulkan requires. Unsynced takes
+/// `IMMEDIATE` where offered (what macOS does: tear rather than wait) and
+/// otherwise `FIFO`: `MAILBOX` is only ever asked for by name, because it
+/// brought back a black L of stale engine viewport after the join resize that
+/// `FIFO` does not show (laptop, 8 of 8 joins).
+pub(super) fn choose_present_mode(
+    modes: &[vk::PresentModeKHR],
+    display_sync: bool,
+) -> vk::PresentModeKHR {
     static USER_PRESENTATION_MODE: LazyLock<Option<vk::PresentModeKHR>> = LazyLock::new(|| {
         match std::env::var("ROSEMARY_METAL_PRESENTATION_MODE").as_deref() {
             Ok("immediate") => Some(vk::PresentModeKHR::IMMEDIATE),
@@ -38,15 +45,21 @@ pub(super) fn choose_present_mode(modes: &[vk::PresentModeKHR]) -> vk::PresentMo
         }
     });
 
-    let default_mode = USER_PRESENTATION_MODE.unwrap_or(vk::PresentModeKHR::MAILBOX);
-    if modes.contains(&default_mode) {
-        default_mode
-    } else {
-        if let Some(requested) = *USER_PRESENTATION_MODE {
-            eprintln!(
-                "rosemary: tried to use user specified presentation mode {requested:?} but the compositor didn't support it. falling back to fifo."
-            );
+    if let Some(requested) = *USER_PRESENTATION_MODE {
+        if modes.contains(&requested) {
+            return requested;
         }
+        eprintln!(
+            "rosemary: tried to use user specified presentation mode {requested:?} but the compositor didn't support it. falling back to fifo."
+        );
+        return vk::PresentModeKHR::FIFO;
+    }
+    if display_sync {
+        return vk::PresentModeKHR::FIFO;
+    }
+    if modes.contains(&vk::PresentModeKHR::IMMEDIATE) {
+        vk::PresentModeKHR::IMMEDIATE
+    } else {
         vk::PresentModeKHR::FIFO
     }
 }
