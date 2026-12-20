@@ -1969,10 +1969,42 @@ fn fast_direct_scene(
 /// Direct opaque presents have nothing to coalesce, so they do not wait for
 /// the multi-layer Core Animation batching heuristic.
 fn pending_batch_delay(swapchain: &Swapchain) -> Duration {
+    #[static_init::dynamic]
+    static KEEP_BATCH: bool = std::env::var_os("ROSEMARY_METAL_FIFO_BATCH").is_some_and(|v| v == "1");
     if swapchain.direct.is_some() {
+        return Duration::ZERO;
+    }
+    let game_layers = swapchain
+        .layers
+        .iter()
+        .filter(|&&layer| layer != swapchain.window)
+        .count();
+    queued_batch_delay(
+        swapchain.present_mode,
+        game_layers,
+        *KEEP_BATCH,
+        swapchain.compositor_batch_delay,
+    )
+}
+
+/// A queued mode with one game layer has nothing to gather, and the delay
+/// moved each frame's hand-over relative to the vblank it was aimed at, so a
+/// frame that landed a few ms before one slipped a whole refresh. The old
+/// batching is kept behind `ROSEMARY_METAL_FIFO_BATCH=1` for comparison.
+fn queued_batch_delay(
+    mode: vk::PresentModeKHR,
+    game_layers: usize,
+    keep_batch: bool,
+    configured: Duration,
+) -> Duration {
+    let queued = matches!(
+        mode,
+        vk::PresentModeKHR::FIFO | vk::PresentModeKHR::FIFO_RELAXED
+    );
+    if queued && !keep_batch && game_layers <= 1 {
         Duration::ZERO
     } else {
-        swapchain.compositor_batch_delay
+        configured
     }
 }
 

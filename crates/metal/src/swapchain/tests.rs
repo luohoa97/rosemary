@@ -18970,3 +18970,14 @@ surface_tests! {
     reduced_surface_contents_composite_like_the_cpu(true) { surface_contents_composite_like_the_cpu(false, SurfaceLook::Reduced); }
     fractional_scaled_surface_contents_composite_like_the_cpu(true) { surface_contents_composite_like_the_cpu(false, SurfaceLook::Fractional); }
 }
+
+#[test]
+fn queued_modes_skip_the_batch_wait_for_one_game_layer() {
+    let wait = Duration::from_millis(4);
+    for mode in [vk::PresentModeKHR::FIFO, vk::PresentModeKHR::FIFO_RELAXED] {
+        assert_eq!(queued_batch_delay(mode, 1, false, wait), Duration::ZERO);
+        assert_eq!(queued_batch_delay(mode, 2, false, wait), wait);
+        assert_eq!(queued_batch_delay(mode, 1, true, wait), wait);
+    }
+    assert_eq!(queued_batch_delay(vk::PresentModeKHR::MAILBOX, 1, false, wait), wait);
+}
