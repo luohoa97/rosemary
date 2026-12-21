@@ -3311,3 +3311,94 @@ fn source_msl_prefers_its_own_declaration_of_a_standard_structure() {
     let library = translate_msl(source, &TargetProfile::vulkan_1_3()).unwrap();
     assert!(library.rejected.is_empty());
 }
+
+/// `values[i64(i) + 0]` as LLVM writes it: a 64-bit constant steps the pointer
+/// and an extended 32-bit value indexes it.
+fn wide_index_kernel(after: Vec<Instruction>, extra: Vec<Type>) -> Module {
+    let wide = Type::Int {
+        bits: 64,
+        signed: false,
+    };
+    let pointer = Type::Pointer {
+        space: AddressSpace::Device,
+        pointee: Box::new(Type::u32()),
+    };
+    let address = |result, index| Instruction {
+        result: Some(ValueId(result)),
+        kind: InstructionKind::BufferAddress {
+            pointer: Operand::Value(ValueId(0)),
+            indices: vec![index],
+        },
+    };
+    let mut values = vec![pointer.clone(), Type::u32(), wide.clone(), pointer];
+    values.extend(extra);
+    let mut instructions = vec![
+        address(1, Operand::Integer { ty: wide, value: 0 }),
+        Instruction {
+            result: Some(ValueId(2)),
+            kind: InstructionKind::Load {
+                pointer: Operand::Value(ValueId(1)),
+            },
+        },
+        Instruction {
+            result: Some(ValueId(3)),
+            kind: InstructionKind::Convert {
+                op: ConvertOp::ZeroExtend,
+                value: Operand::Value(ValueId(2)),
+            },
+        },
+        address(4, Operand::Value(ValueId(3))),
+        Instruction {
+            result: None,
+            kind: InstructionKind::Store {
+                pointer: Operand::Value(ValueId(4)),
+                value: Operand::Value(ValueId(2)),
+            },
+        },
+    ];
+    instructions.extend(after);
+    typed_buffer_kernel(Type::u32(), values, instructions)
+}
+
+#[test]
+fn a_64bit_index_does_not_require_shader_int64() {
+    let module = wide_index_kernel(Vec::new(), Vec::new());
+    module.verify().unwrap();
+    let requires = |shader_int64| {
+        let target = TargetProfile {
+            shader_int64,
+            ..TargetProfile::vulkan_1_3()
+        };
+        let artifact = emit_spirv(&module, &target).unwrap().entries.remove(0);
+        artifact
+            .required
+            .capabilities
+            .contains(&"Int64".to_string())
+    };
+    assert!(!requires(false));
+    // A device which has the feature is given the shader it always was.
+    assert!(requires(true));
+}
+
+#[test]
+fn arithmetic_on_64bit_values_still_requires_shader_int64() {
+    // The same extended value, also added to itself: narrowing it would lose
+    // the carry the shader asked for.
+    let module = wide_index_kernel(
+        vec![Instruction {
+            result: Some(ValueId(5)),
+            kind: InstructionKind::IntegerBinary {
+                op: IntegerBinaryOp::Add,
+                lhs: Operand::Value(ValueId(3)),
+                rhs: Operand::Value(ValueId(3)),
+            },
+        }],
+        vec![Type::Int {
+            bits: 64,
+            signed: false,
+        }],
+    );
+    module.verify().unwrap();
+    let error = emit_spirv(&module, &TargetProfile::vulkan_1_3()).unwrap_err();
+    assert!(error.to_string().contains("Int64"));
+}
