@@ -213,9 +213,14 @@ pub fn lock_on_toplevel() -> bool {
             true => var("CORDIAL_POINTER_LOCK_SURFACE"),
             false => chosen,
         };
+        let mut desktop = var("XDG_CURRENT_DESKTOP");
+        // sway does not set it. Started from a console, its socket is the only sign.
+        if desktop.is_empty() && std::env::var_os("SWAYSOCK").is_some() {
+            desktop = "sway".into();
+        }
         choose_toplevel(
             &chosen,
-            &var("XDG_CURRENT_DESKTOP"),
+            &desktop,
             &var("XDG_SESSION_DESKTOP"),
             std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some(),
         )
@@ -229,7 +234,12 @@ pub fn claims_whole_window(dialog_up: bool) -> bool {
 }
 
 pub fn choose_toplevel(chosen: &str, desktop: &str, session: &str, hyprland: bool) -> bool {
+    // sway activates a constraint only on the surface with keyboard focus
+    // (`handle_pointer_constraint`), which is GTK's toplevel and never the
+    // game's subsurface: a canvas lock there is never answered (Cordial #413).
+    let sway = |names: &str| names.split(':').any(|n| n.eq_ignore_ascii_case("sway"));
     cordial_window_policy::lock_on_toplevel(chosen, desktop, session, hyprland)
+        || (chosen != "canvas" && (sway(desktop) || sway(session)))
 }
 
 /// Whether a locked camera gets the compositor's accelerated deltas. As
@@ -976,6 +986,10 @@ mod tests {
         assert!(choose_toplevel("", "", "", true));
         assert!(choose_toplevel("toplevel", "GNOME", "", false));
         assert!(!choose_toplevel("canvas", "KDE", "", false));
+        assert!(choose_toplevel("", "sway:wlroots", "", false));
+        assert!(choose_toplevel("", "", "sway", false));
+        assert!(!choose_toplevel("", "labwc:wlroots", "", false));
+        assert!(!choose_toplevel("canvas", "sway", "", false));
     }
 
     #[test]
