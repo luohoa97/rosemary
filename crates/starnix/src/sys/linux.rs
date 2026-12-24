@@ -508,6 +508,7 @@ pub fn peer(fd: RawFd) -> Option<Peer> {
     Some(Peer {
         pid: Some(cred.pid.as_raw_pid()),
         uid: cred.uid.as_raw(),
+        gid: cred.gid.as_raw(),
     })
 }
 
@@ -523,6 +524,14 @@ pub fn fd_target(fd: RawFd) -> Option<PathBuf> {
 // by one and not detected here.
 pub fn folds_case(_directory: &std::ffi::CStr) -> bool {
     false
+}
+
+pub fn reserve(fd: RawFd, offset: libc::off_t, length: libc::off_t) -> io::Result<()> {
+    // SAFETY: takes no pointer.
+    match unsafe { libc::fallocate(fd, libc::FALLOC_FL_KEEP_SIZE, offset, length) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 
 pub fn errno_location() -> *mut libc::c_int {

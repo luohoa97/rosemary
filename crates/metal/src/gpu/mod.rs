@@ -156,6 +156,9 @@ pub struct Gpu {
     /// does: Metal's `hasUnifiedMemory`, which decides whether a managed
     /// buffer needs a copy of its own in device memory.
     pub(crate) unified_memory: bool,
+    /// Whether the device reports what each memory heap has left
+    /// (`VK_EXT_memory_budget`).
+    memory_budget: bool,
     pub(crate) max_viewports: u32,
     /// One layout per distinct set of Metal binding indices, so pipelines
     /// sharing a resource shape share a layout.
@@ -276,6 +279,8 @@ pub struct Gpu {
 /// What importing a dma-buf as an image takes.
 pub(crate) struct DmabufImport {
     pub memory_fd: ash::khr::external_memory_fd::Device,
+    /// Where the device can share semaphores too.
+    pub semaphore_fd: Option<ash::khr::external_semaphore_fd::Device>,
     /// Whether ownership comes from `VK_QUEUE_FAMILY_FOREIGN_EXT`, rather
     /// than the less specific `VK_QUEUE_FAMILY_EXTERNAL`.
     pub foreign: bool,
@@ -831,6 +836,7 @@ impl Gpu {
             && has(ash::ext::image_drm_format_modifier::NAME)
             && (target.vulkan_version >= (1, 2) || has(ash::khr::image_format_list::NAME));
         let foreign = dmabuf && has(ash::ext::queue_family_foreign::NAME);
+        let semaphore_fd = dmabuf && has(ash::khr::external_semaphore_fd::NAME);
         if dmabuf {
             enabled.push(ash::khr::external_memory_fd::NAME.as_ptr());
             enabled.push(ash::ext::external_memory_dma_buf::NAME.as_ptr());
@@ -841,10 +847,17 @@ impl Gpu {
             if foreign {
                 enabled.push(ash::ext::queue_family_foreign::NAME.as_ptr());
             }
+            if semaphore_fd {
+                enabled.push(ash::khr::external_semaphore_fd::NAME.as_ptr());
+            }
         }
         let host_import = has(ash::ext::external_memory_host::NAME);
         if host_import {
             enabled.push(ash::ext::external_memory_host::NAME.as_ptr());
+        }
+        let memory_budget = has(ash::ext::memory_budget::NAME);
+        if memory_budget {
+            enabled.push(ash::ext::memory_budget::NAME.as_ptr());
         }
         // Dynamic rendering and extended dynamic state are core in Vulkan 1.3,
         // but RADV gates its PS epilog cache on the EXT feature bit, which is
@@ -957,6 +970,8 @@ impl Gpu {
             metal_objects.then(|| ash::ext::metal_objects::Device::new(instance, &device));
         let dmabuf = dmabuf.then(|| DmabufImport {
             memory_fd: ash::khr::external_memory_fd::Device::new(instance, &device),
+            semaphore_fd: semaphore_fd
+                .then(|| ash::khr::external_semaphore_fd::Device::new(instance, &device)),
             foreign,
             render_node,
         });
@@ -1006,6 +1021,7 @@ impl Gpu {
             memory,
             limits: properties.limits,
             unified_memory,
+            memory_budget,
             layouts: Mutex::new(HashMap::new()),
             render_passes: Mutex::new(Default::default()),
             pipeline_cache,

@@ -102,10 +102,7 @@ unsafe extern "C" fn shared_application(class: Id, _sel: Sel) -> Id {
     // that reaches for it.
     let sel = objc::sel::get("init");
     // SAFETY: `-init` is `id (id, SEL)`.
-    let initialized = unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(app, sel)
-    };
+    let initialized = unsafe { objc::msg_send!(app, sel; Id) };
     if !initialized.is_null() && initialized != app {
         publish(initialized);
     }
@@ -318,19 +315,12 @@ fn launch_files() -> Vec<String> {
         let class = objc::class::lookup(c"NSFileManager").expect("Foundation registered it");
         // SAFETY: `id (Class, SEL)`.
         unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(
-                objc::class::ptr(class) as Id,
-                objc::sel::get("defaultManager"),
-            )
+            objc::msg_send!(objc::class::ptr(class) as Id, objc::sel::get("defaultManager"); Id)
         }
     };
     let directory = {
         // SAFETY: `NSString * (id, SEL)`.
-        let path = unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(manager, objc::sel::get("currentDirectoryPath"))
-        };
+        let path = unsafe { objc::msg_send!(manager, objc::sel::get("currentDirectoryPath"); Id) };
         // SAFETY: a string or nil.
         String::from_utf8_lossy(&unsafe { foundation::string::bytes(path) }).into_owned()
     };
@@ -594,10 +584,7 @@ fn wait_interval(until: Id) -> f64 {
         return 0.0;
     }
     // SAFETY: `-timeIntervalSinceNow` is `double (id, SEL)` on an `NSDate`.
-    let seconds = unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> f64 = std::mem::transmute(objc::msg::entry());
-        f(until, objc::sel::get("timeIntervalSinceNow"))
-    };
+    let seconds = unsafe { objc::msg_send!(until, objc::sel::get("timeIntervalSinceNow"); f64) };
     seconds.max(0.0)
 }
 
@@ -697,6 +684,23 @@ unsafe extern "C" fn next_event(
     unsafe { service_run_loop(&mode, seconds) };
     queued_event(mask, dequeue != 0)
 }
+
+/// The next event `mask` takes, or null after a short wait, for a loop of
+/// AppKit's own that tracks the pointer.
+pub(crate) fn tracking_event(mask: u64) -> Id {
+    register_common_modes();
+    crate::event::pump(shared());
+    let event = queued_event(mask, true);
+    if !event.is_null() {
+        return event;
+    }
+    // SAFETY: on the main thread, called from a guest's event handler.
+    unsafe { service_run_loop(EVENT_TRACKING_MODE, 0.002) };
+    queued_event(mask, true)
+}
+
+/// `NSEventTrackingRunLoopMode`, the mode AppKit tracks the pointer in.
+pub(crate) const EVENT_TRACKING_MODE: &str = "NSEventTrackingRunLoopMode";
 
 /// `-stop:`, which ends the loop above after the current turn.
 unsafe extern "C" fn stop(receiver: Id, _sel: Sel, _sender: Id) {
@@ -899,8 +903,7 @@ pub(crate) fn check_last_window_closed() {
         // SAFETY: `-terminate:` is `void (id, SEL, id)`; sent so a subclass's
         // override runs.
         unsafe {
-            let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-            f(app, objc::sel::get("terminate:"), app);
+            objc::msg_send!(app, objc::sel::get("terminate:"), app => Id; ());
         }
     }
 }
@@ -1184,8 +1187,7 @@ pub(crate) unsafe fn send_event_through(receiver: Id, event: Id) {
     let outer = CURRENT_EVENT.swap(event as usize, Ordering::AcqRel);
     // SAFETY: the caller's obligation; `-sendEvent:` is `void (id, SEL, id)`.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get("sendEvent:"), event);
+        objc::msg_send!(receiver, objc::sel::get("sendEvent:"), event => Id; ());
     }
     CURRENT_EVENT.store(outer, Ordering::Release);
 }
@@ -1280,11 +1282,10 @@ unsafe extern "C" fn begin_modal_session(receiver: Id, _sel: Sel, window: Id) ->
         // SAFETY: `-makeKeyAndOrderFront:` is `void (id, SEL, id)`, sent so a
         // window subclass's override runs.
         unsafe {
-            let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-            f(
+            objc::msg_send!(
                 window,
                 objc::sel::get("makeKeyAndOrderFront:"),
-                std::ptr::null_mut(),
+                std::ptr::null_mut() => Id; ()
             );
         }
     }
@@ -1552,6 +1553,9 @@ pub(crate) fn install() {
         // has none of. Gecko drops a hidden popup from it.
         "_removeWindowFromCache:" => ignored_sender, c"v24@0:8@16";
         // Private but SDL 1.2's SDLMain calls it for the application menu.
+        // FIXME (ACCURACY): the Help menu has no search field yet.
+        "registerUserInterfaceItemSearchHandler:" => ignored_sender, c"v24@0:8@16";
+        "unregisterUserInterfaceItemSearchHandler:" => ignored_sender, c"v24@0:8@16";
         "setAppleMenu:" => ignored_sender, c"v24@0:8@16";
         "hide:" => ignored_sender, c"v24@0:8@16";
         "hideOtherApplications:" => ignored_sender, c"v24@0:8@16";
@@ -1850,12 +1854,8 @@ mod tests {
         unsafe extern "C" fn open_urls(_receiver: Id, _sel: Sel, _app: Id, urls: Id) {
             // SAFETY: an `NSArray` of `NSURL`, which is what is sent.
             let first = unsafe {
-                let f: unsafe extern "C" fn(Id, Sel) -> Id =
-                    std::mem::transmute(objc::msg::entry());
-                f(
-                    f(urls, objc::sel::get("firstObject")),
-                    objc::sel::get("absoluteString"),
-                )
+                let url = objc::msg_send!(urls, objc::sel::get("firstObject"); Id);
+                objc::msg_send!(url, objc::sel::get("absoluteString"); Id)
             };
             // SAFETY: an `NSString` the URL answered with.
             let bytes = unsafe { foundation::string::bytes(first) };

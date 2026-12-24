@@ -138,6 +138,13 @@ pub(crate) fn make_toplevel(
     None
 }
 
+/// Whether the host holds `window`, and so decides its size.
+pub(crate) fn hosts(window: sdl3::Window) -> bool {
+    EMBEDDER
+        .get()
+        .is_some_and(|embedder| (embedder.hosts)(window))
+}
+
 /// The program titled `window`. The host decides whether that is its title.
 pub(crate) fn retitle(window: sdl3::Window, title: &str) {
     if let Some(embedder) = EMBEDDER.get()

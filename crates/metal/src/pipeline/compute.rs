@@ -27,6 +27,7 @@ impl ComputePipeline {
         device: objc::object::Id,
         entry: &EntryArtifact,
     ) -> Result<Self, String> {
+        super::expect_stage(entry, Stage::Kernel)?;
         let module = gpu.create_shader_module(&entry.words, &entry.name)?;
         let layouts = layouts_for(gpu, &[&entry.resources])?;
         let pipeline = Self {
