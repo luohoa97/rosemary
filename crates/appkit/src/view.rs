@@ -1887,10 +1887,7 @@ unsafe extern "C" fn set_wants_layer(receiver: Id, _sel: Sel, wants: u8) {
         return;
     }
     // SAFETY: `-makeBackingLayer` is `CALayer *(id, SEL)`, answered at +0.
-    let layer = unsafe {
-        let make: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        make(receiver, objc::sel::get("makeBackingLayer"))
-    };
+    let layer = unsafe { objc::msg_send!(receiver, objc::sel::get("makeBackingLayer"); Id) };
     if layer.is_null() {
         return;
     }
@@ -1902,10 +1899,10 @@ unsafe extern "C" fn set_wants_layer(receiver: Id, _sel: Sel, wants: u8) {
     }
     crate::layer::set_contents_gravity_for_placement(layer, contents_placement(receiver));
     send_object(receiver, "setLayer:", layer);
-    // `-setLayer:` may be overridden to refuse; the flag describes the layer
-    // the view ended up with.
+    // `-setLayer:` may be overridden to refuse, or to wrap the layer in one of
+    // its own as Qt does; the flag describes the layer the view ended up with.
     let view = view_of(receiver);
-    if view.layer == layer {
+    if !view.layer.is_null() {
         view.layer_backing |= BACKING_LAYER;
     }
 }
@@ -1913,8 +1910,7 @@ unsafe extern "C" fn set_wants_layer(receiver: Id, _sel: Sel, wants: u8) {
 fn send_object(receiver: Id, name: &str, object: Id) {
     // SAFETY: a `void (id, SEL, id)` method on a live view.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(name), object);
+        objc::msg_send!(receiver, objc::sel::get(name), object => Id; ());
     }
 }
 
@@ -1933,10 +1929,7 @@ unsafe extern "C" fn make_backing_layer(_receiver: Id, _sel: Sel) -> Id {
         return std::ptr::null_mut();
     };
     // SAFETY: `+layer` is `id (Class, SEL)`.
-    unsafe {
-        let make: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        make(objc::class::ptr(class) as Id, objc::sel::get("layer"))
-    }
+    unsafe { objc::msg_send!(objc::class::ptr(class) as Id, objc::sel::get("layer"); Id) }
 }
 
 unsafe extern "C" fn wants_layer(receiver: Id, _sel: Sel) -> u8 {
@@ -2390,6 +2383,19 @@ pub fn holds(view: Id, rect: NSRect, point: NSPoint) -> bool {
 ///
 /// `view` is null or a view of this crate's.
 pub unsafe fn presentation_frame(view: Id) -> Option<Frame> {
+    mapped_frame(view, true)
+}
+
+/// Overlays must not inherit the whole-window fallback of an unsized layer.
+pub(crate) fn overlay_frame(view: Id) -> Option<Frame> {
+    let size = frame_of(view).size;
+    if size.width <= 0.0 || size.height <= 0.0 {
+        return None;
+    }
+    mapped_frame(view, false)
+}
+
+fn mapped_frame(view: Id, fallback_to_content: bool) -> Option<Frame> {
     if !is_view(view) {
         return None;
     }
@@ -2412,6 +2418,9 @@ pub unsafe fn presentation_frame(view: Id) -> Option<Frame> {
     // edges as the destination clip; the *unclipped* rectangle is needed for
     // Metal's destination-to-source mapping when views overhang the window.
     if rounded.w == 0 || rounded.h == 0 {
+        if !fallback_to_content {
+            return None;
+        }
         let surface = crate::window::surface_frame(window)?;
         let inset = crate::window::content_inset(window).min(surface.size.height);
         rounded = crate::window::pixel_rect_from_surface(
@@ -2439,6 +2448,24 @@ pub unsafe fn presentation_frame(view: Id) -> Option<Frame> {
         window_height: host_pixels.1.max(0) as u32,
     };
     Some(frame)
+}
+
+/// Whether `view` covers all its window shows below the titlebar.
+pub(crate) fn fills_window(view: Id) -> bool {
+    let size = frame_of(view).size;
+    if size.width <= 0.0 || size.height <= 0.0 {
+        return false;
+    }
+    // A render thread can bind a remade popup before SDL publishes its pixel size.
+    let content = unsafe { crate::window::content_view_of(window_of(view)) };
+    let view = rect_in_window(view);
+    let content = rect_in_window(content);
+    content.size.width > 0.0
+        && content.size.height > 0.0
+        && view.origin.x <= content.origin.x
+        && view.origin.y <= content.origin.y
+        && view.origin.x + view.size.width >= content.origin.x + content.size.width
+        && view.origin.y + view.size.height >= content.origin.y + content.size.height
 }
 
 /// Where `layer`, the layer of `view`, shows contents of `size` pixels, in the
@@ -3331,8 +3358,7 @@ fn tell_tree(view: Id, selector: &str, argument: Id) {
     let sel = objc::sel::get(selector);
     // SAFETY: `void (id, SEL, id)`, which the hierarchy hooks are.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(view, sel, argument);
+        objc::msg_send!(view, sel, argument => Id; ());
     }
     for child in subviews_of(view) {
         tell_tree(child, selector, argument);
@@ -3358,8 +3384,7 @@ fn tell_tree_bare(view: Id, selector: &str) {
 fn tell(view: Id, selector: &str, argument: Id) {
     // SAFETY: `void (id, SEL, id)`.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(view, objc::sel::get(selector), argument);
+        objc::msg_send!(view, objc::sel::get(selector), argument => Id; ());
     }
 }
 
@@ -3619,6 +3644,7 @@ unsafe extern "C" fn dealloc(receiver: Id, _sel: Sel) {
     objc::arc::release(subviews);
     crate::layout::forget(receiver);
     crate::backing::forget(receiver);
+    crate::drag::forget(receiver);
     let tracking_areas = std::mem::replace(&mut view.tracking_areas, std::ptr::null_mut());
     objc::arc::release(tracking_areas);
     let layer = std::mem::replace(&mut view.layer, std::ptr::null_mut());
@@ -3839,8 +3865,6 @@ pub fn is_hidden_or_has_hidden_ancestor(view: Id) -> bool {
 
 unsafe extern "C" fn ignored(_receiver: Id, _sel: Sel) {}
 
-unsafe extern "C" fn ignored_object(_receiver: Id, _sel: Sel, _object: Id) {}
-
 unsafe extern "C" fn ignored_flag(_receiver: Id, _sel: Sel, _flag: u8) {}
 
 unsafe extern "C" fn ignored_integer(_receiver: Id, _sel: Sel, _value: isize) {}
@@ -3890,10 +3914,7 @@ unsafe extern "C" fn effective_appearance(receiver: Id, sel: Sel) -> Id {
 /// `-menuForEvent:`: the view's own menu.
 unsafe extern "C" fn menu_for_event(receiver: Id, _sel: Sel, _event: Id) -> Id {
     // SAFETY: `-menu` is `NSMenu *(id, SEL)`, sent so an override answers.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get("menu"))
-    }
+    unsafe { objc::msg_send!(receiver, objc::sel::get("menu"); Id) }
 }
 
 /// `-rightMouseDown:`: the menu `-menuForEvent:` answers, as a context menu;
@@ -4031,10 +4052,6 @@ pub(crate) fn install() {
         // Drawing focus rings belongs to AppKit's control renderer, which this
         // view does not have; accepting the policy still lets Qt construct it.
         "setFocusRingType:" => ignored_integer, c"v24@0:8Q16";
-        // Drag delivery is not wired to SDL yet, but registration itself has
-        // no observable result other than which future drag messages arrive.
-        "registerForDraggedTypes:" => ignored_object, c"v24@0:8@16";
-        "unregisterDraggedTypes" => ignored, c"v16@0:8";
         "setAutoresizingMask:" => set_autoresizing_mask, c"v24@0:8Q16";
         "autoresizingMask" => autoresizing_mask, c"Q16@0:8";
         "setAutoresizesSubviews:" => set_autoresizes_subviews, c"v20@0:8c16";
@@ -4827,6 +4844,90 @@ mod tests {
         );
         crate::backing::forget(native);
         objc::arc::release(window);
+    }
+
+    /// Whichever was last given a picture: a view that takes a new surface
+    /// gives its overlay up and sets it again.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
+    fn overlapping_overlays_are_stacked_as_their_views_are() {
+        const BELOW: [u8; 4] = [0, 0, 255, 255];
+        const ABOVE: [u8; 4] = [0, 255, 0, 255];
+        if !sdl3::isolated::run_here() {
+            return;
+        }
+        crate::bootstrap();
+        if !sdl3::may_pump() {
+            return;
+        }
+        let frame = |width, height| NSRect {
+            origin: NSPoint { x: 0.0, y: 0.0 },
+            size: NSSize { width, height },
+        };
+        let create = |class: &std::ffi::CStr| {
+            objc::object::create_instance(objc::class::lookup(class).unwrap(), 0)
+        };
+        let view = |frame| unsafe {
+            init_with_frame(create(c"NSView"), objc::sel::get("initWithFrame:"), frame)
+        };
+        let window = create(c"NSWindow");
+        let content = view(frame(64.0, 64.0));
+        let (below, above) = (view(frame(64.0, 64.0)), view(frame(64.0, 64.0)));
+        unsafe {
+            let init: unsafe extern "C" fn(Id, Sel, NSRect, u64, u64, u8) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            let init_window = objc::sel::get("initWithContentRect:styleMask:backing:defer:");
+            init(window, init_window, frame(64.0, 64.0), 0, 2, 0);
+            let send: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
+            send(window, objc::sel::get("setContentView:"), content);
+            send(content, objc::sel::get("addSubview:"), below);
+            send(content, objc::sel::get("addSubview:"), above);
+            send(window, objc::sel::get("orderFront:"), std::ptr::null_mut());
+        }
+        let show = |view, color: [u8; 4]| {
+            crate::backing::set_overlay(
+                view,
+                crate::backing::Overlay {
+                    width: 1,
+                    height: 1,
+                    picture: crate::backing::Picture::Pixels(color.to_vec()),
+                },
+            );
+        };
+        show(above, ABOVE);
+        show(below, BELOW);
+        assert_eq!(crate::backing::shown_pixel_for_tests(window, 32, 32), ABOVE);
+
+        // A GPU frame below the pixels must not cover them on presentation.
+        use crate::backing::{Dmabuf, GpuPicture, Overlay, Picture, Store};
+        let picture = std::sync::Arc::new(Dmabuf {
+            width: 1,
+            height: 1,
+            fourcc: crate::backing::DRM_FORMAT_XRGB8888,
+            modifier: crate::backing::DRM_FORMAT_MOD_INVALID,
+            planes: Vec::new(),
+            surface: None,
+        });
+        crate::backing::set_overlay(
+            below,
+            Overlay {
+                width: 1,
+                height: 1,
+                picture: Picture::Dmabuf(picture),
+            },
+        );
+        let sdl = unsafe { crate::window::sdl_window(window) };
+        let overlays = crate::backing::gpu_overlay_instances_for_tests(sdl, &Store::new(64, 64));
+        assert_eq!(overlays.len(), 2);
+        assert!(matches!(overlays[0].picture, GpuPicture::Dmabuf(_)));
+        let GpuPicture::Pixels(pixels) = &overlays[1].picture else {
+            panic!("missing foreground pixels")
+        };
+        assert_eq!(overlays[1].view, above as usize);
+        assert_eq!(&pixels[..4], &ABOVE);
     }
 
     /// A drawable larger than its layer, under a gravity other than `resize`,
@@ -6097,9 +6198,7 @@ mod tests {
         let content = view(rect(0.0, 0.0, 320.0, 240.0));
         let set_content = objc::sel::get("setContentView:");
         unsafe {
-            let f: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
-                std::mem::transmute(objc::msg::entry());
-            f(window, set_content, content);
+            objc::msg_send!(window, set_content, content => Id; ());
         }
         let metal = objc::class::lookup(c"CAMetalLayer").expect("CAMetalLayer");
         let maker = objc::sel::get("layer");
@@ -6233,9 +6332,7 @@ mod tests {
             "removed-on-completion CA animation did not restore model alpha"
         );
         unsafe {
-            let remove: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
-                std::mem::transmute(objc::msg::entry());
-            remove(second, objc::sel::get("removeAnimationForKey:"), key);
+            objc::msg_send!(second, objc::sel::get("removeAnimationForKey:"), key => Id; ());
         }
         for value in [key, from, to] {
             objc::arc::release(value);
@@ -7492,7 +7589,7 @@ mod tests {
         assert!(
             overlays
                 .iter()
-                .all(|overlay| std::sync::Arc::ptr_eq(&overlay.picture, &shared))
+                .all(|overlay| matches!(&overlay.picture, crate::backing::GpuPicture::Dmabuf(p) if std::sync::Arc::ptr_eq(p, &shared)))
         );
         // A 6K DMA source is accepted without a full CPU allocation and
         // must remain an independent top layer rather than being flattened.

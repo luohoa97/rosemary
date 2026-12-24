@@ -10,6 +10,8 @@ pub struct Adapter {
     pub handle: usize,
     pub name: String,
     pub recommended_working_set: u64,
+    /// Whether it draws with the CPU.
+    pub software: bool,
     pub target: metal_translate::TargetProfile,
     /// Every device extension the driver lists, for a report of what a
     /// pipeline strategy could use.
@@ -197,6 +199,7 @@ fn initialize() -> Result<State, String> {
                     handle: handle.as_raw() as usize,
                     name,
                     recommended_working_set: recommended_working_set(&memory, budget.as_ref()),
+                    software: properties.device_type == vk::PhysicalDeviceType::CPU,
                     target,
                     extensions: device_extensions
                         .iter()

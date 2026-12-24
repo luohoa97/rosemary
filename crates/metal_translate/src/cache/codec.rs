@@ -118,6 +118,7 @@ fn write_entry(payload: &mut Vec<u8>, entry: &EntryArtifact) {
         payload.push(u8::from(resource.sampled));
         payload.push(u8::from(resource.texel_buffer));
         write_inline_sampler(payload, resource.inline_sampler.as_ref());
+        write_u32(payload, resource.argument_offset.unwrap_or(u32::MAX));
     }
     write_strings(payload, &entry.required.capabilities);
     write_strings(payload, &entry.required.extensions);
@@ -153,6 +154,10 @@ fn read_entry(reader: &mut Reader<'_>) -> Option<EntryArtifact> {
             sampled: reader.boolean()?,
             texel_buffer: reader.boolean()?,
             inline_sampler: read_inline_sampler(reader)?,
+            argument_offset: match reader.u32()? {
+                u32::MAX => None,
+                offset => Some(offset),
+            },
         });
     }
     let required = RequiredFeatures {

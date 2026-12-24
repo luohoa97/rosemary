@@ -990,6 +990,37 @@ fn detach(layer: Id) {
     }
 }
 
+/// The view whose layer tree `layer` is in, or null.
+pub(crate) fn owning_view(layer: Id) -> Id {
+    read_all_nodes(|nodes| {
+        let above = |at: &usize| {
+            nodes
+                .get(at)
+                .map(|node| node.superlayer)
+                .filter(|&at| at != 0)
+        };
+        std::iter::successors(Some(layer as usize), above)
+            .take(256)
+            // SAFETY: the layer itself, and layers in the table, which leave
+            // it before they are freed.
+            .map(|at| unsafe { crate::layer::view_of(at as Id) })
+            .find(|view| !view.is_null())
+            .unwrap_or(std::ptr::null_mut())
+    })
+}
+
+/// `layer`'s sublayers in order, each retained for the caller.
+pub(crate) fn retained_sublayers(layer: Id) -> Vec<Id> {
+    read_node(layer, |node| {
+        node.map_or_else(Vec::new, |node| {
+            node.sublayers
+                .iter()
+                .map(|&sublayer| objc::arc::retain(sublayer as Id))
+                .collect()
+        })
+    })
+}
+
 fn insert(receiver: Id, layer: Id, index: Option<usize>) {
     if layer.is_null() || layer == receiver {
         return;
@@ -1004,6 +1035,7 @@ fn insert(receiver: Id, layer: Id, index: Option<usize>) {
     });
     with_node(layer, |node| node.superlayer = receiver as usize);
     changed(receiver);
+    crate::layer::invalidate_layout(receiver);
 }
 
 unsafe extern "C" fn add_sublayer(receiver: Id, _sel: Sel, layer: Id) {
@@ -2162,10 +2194,7 @@ fn number(value: Id) -> Option<f64> {
         return None;
     }
     // SAFETY: `-doubleValue` is `double (id, SEL)`.
-    Some(unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> f64 = std::mem::transmute(objc::msg::entry());
-        f(value, objc::sel::get("doubleValue"))
-    })
+    Some(unsafe { objc::msg_send!(value, objc::sel::get("doubleValue"); f64) })
 }
 
 unsafe extern "C" fn key_path(receiver: Id, _sel: Sel) -> Id {
@@ -4407,6 +4436,8 @@ pub(crate) fn install() {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use crate::status::send_rect_stret;
+
     use super::*;
 
     #[test]
@@ -7242,7 +7273,7 @@ pub(crate) mod tests {
         send::<NSPoint, ()>(child, "setPosition:", NSPoint { x: 3.0, y: 2.0 });
 
         assert_eq!(red_columns(&render_sublayers(view, 10, 4)), [1, 2, 3, 4]);
-        let frame: NSRect = send(child, "frame", ());
+        let frame: NSRect = send_rect_stret(child, "frame");
         assert_eq!((frame.origin.x, frame.size.width), (1.0, 4.0));
         objc::arc::pool_pop(pool);
     }

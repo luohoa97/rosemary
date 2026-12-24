@@ -445,7 +445,7 @@ pub fn peer(fd: RawFd) -> Option<Peer> {
             &mut len,
         )
     };
-    if rc != 0 || cred.cr_version != libc::XUCRED_VERSION {
+    if rc != 0 || cred.cr_version != libc::XUCRED_VERSION || cred.cr_ngroups < 1 {
         return None;
     }
     // SAFETY: the union's only live member; FreeBSD before 13 leaves it zero.
@@ -453,6 +453,7 @@ pub fn peer(fd: RawFd) -> Option<Peer> {
     Some(Peer {
         pid: (pid > 0).then_some(pid),
         uid: cred.cr_uid,
+        gid: cred.cr_groups[0],
     })
 }
 
@@ -504,6 +505,11 @@ pub fn fd_target(fd: RawFd) -> Option<PathBuf> {
 
 pub fn folds_case(_directory: &std::ffi::CStr) -> bool {
     false
+}
+
+// `posix_fallocate` is all there is, and it grows the file.
+pub fn reserve(_: RawFd, _: libc::off_t, _: libc::off_t) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 pub fn errno_location() -> *mut libc::c_int {

@@ -1,5 +1,6 @@
 #![allow(non_snake_case)]
 
+mod argument;
 pub mod background;
 pub mod bundle_shaders;
 mod capture;
@@ -66,8 +67,29 @@ enum LibraryInput {
     Msl(metal_translate::MslSource),
 }
 
+/// A function declared by a precompiled metallib, read before any of its
+/// module's bitcode is translated.
+struct AirFunction {
+    name: String,
+    stage: metal_translate::ir::Stage,
+}
+
+/// A precompiled AIR module, translated when a function in it first needs
+/// code.
+struct AirModule {
+    bitcode: Vec<u8>,
+    functions: Vec<AirFunction>,
+    translation: OnceLock<Result<metal_translate::TranslatedLibrary, String>>,
+}
+
 struct Library {
+    /// Source libraries and metallibs whose metadata could not be read.
     translated: metal_translate::TranslatedLibrary,
+    /// Precompiled modules, translated on first use.
+    air: Vec<AirModule>,
+    /// The hash `ROSEMARY_METAL_PROFILE` labels lazily translated entries
+    /// with; resolved before any module translates.
+    air_hash: Option<u64>,
     /// Retained only when function constants can require another translation.
     input: Option<LibraryInput>,
     /// The profile of the device which made the library.
@@ -82,6 +104,9 @@ struct Function {
     name: String,
     stage: metal_translate::ir::Stage,
     base_entry: Option<usize>,
+    /// The `Library::air` module this function belongs to, when its library
+    /// translates modules lazily.
+    air_module: Option<usize>,
     /// Only the library constants this entry point uses.
     constants: Vec<metal_translate::FunctionConstantInfo>,
     /// The entry point translated for the function constants this function
@@ -102,7 +127,10 @@ impl Function {
             // outlives every pipeline made from it.
             return Some(unsafe { &*(artifact as *const metal_translate::EntryArtifact) });
         }
-        let library = unsafe { object::body::<Library>(self.library) };
+        let library = unsafe { object::body_ref::<Library>(self.library) };
+        if let Some(module) = self.air_module {
+            return library.air_artifact(module, &self.name);
+        }
         self.base_entry
             .and_then(|entry| library.translated.entries.get(entry))
     }
@@ -218,6 +246,7 @@ pub fn bootstrap() {
             "maxThreadgroupMemoryLength" => max_threadgroup_memory, c"Q16@0:8";
             "supportsFeatureSet:" => supports_feature_set, c"B24@0:8Q16";
             "supportsFamily:" => supports_family, c"B24@0:8Q16";
+            "newArgumentEncoderWithArguments:" => argument::new_encoder, c"@24@0:8@16";
             "argumentBuffersSupport" => argument_buffers_tier, c"Q16@0:8";
             "argumentBuffersTier" => argument_buffers_tier, c"Q16@0:8";
             "supportsShaderBarycentricCoordinates" => no, c"B16@0:8";
@@ -334,6 +363,7 @@ pub fn bootstrap() {
                 c"v48@0:8r^v16Q24{_NSRange=QQ}32";
         });
 
+        argument::install();
         resource::install();
         encoder::install();
         pipeline::install();

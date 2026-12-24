@@ -104,6 +104,7 @@ pub unsafe extern "C" fn CGDirectDisplayCopyCurrentMetalDevice(_display: u32) ->
 pub fn data_symbols() -> Vec<(String, u64)> {
     bootstrap();
     [
+        "MTLArgumentDescriptor",
         "MTLTextureDescriptor",
         "MTLVertexDescriptor",
         "MTLVertexAttributeDescriptor",

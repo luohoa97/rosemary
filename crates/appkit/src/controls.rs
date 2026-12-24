@@ -565,8 +565,7 @@ unsafe extern "C" fn stack_detaches_hidden_views(receiver: Id, _sel: Sel) -> u8 
 fn send_object(receiver: Id, selector: &str, argument: Id) {
     // SAFETY: every selector this is used with is `void (id, SEL, id)`.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(selector), argument);
+        objc::msg_send!(receiver, objc::sel::get(selector), argument => Id; ());
     }
 }
 
@@ -1478,6 +1477,18 @@ unsafe extern "C" fn control_base_writing_direction(receiver: Id, _sel: Sel) -> 
         .wrapping_add(WRITING_DIRECTION_NATURAL)
 }
 
+/// `NSUserInterfaceLayoutDirectionRightToLeft`.
+const RIGHT_TO_LEFT: isize = 1;
+
+/// `-[NSControl setUserInterfaceLayoutDirection:]`, which its cell shares.
+/// Unlike `NSView`'s, any value but right to left is left to right.
+/// FIXME (ACCURACY): kept, not applied: controls draw left to right.
+unsafe extern "C" fn control_set_layout_direction(receiver: Id, sel: Sel, direction: isize) {
+    // SAFETY: the same receiver and selector.
+    unsafe { crate::props::set_integer(receiver, sel, usize::from(direction == RIGHT_TO_LEFT)) };
+    crate::backing::needs_display(receiver);
+}
+
 unsafe extern "C" fn control_set_tag(receiver: Id, _sel: Sel, tag: isize) {
     write(buttons(), receiver, slot::TAG, tag as usize);
 }
@@ -1807,10 +1818,7 @@ fn button_text(receiver: Id) -> String {
     let attributed = read(buttons(), receiver, slot::ATTRIBUTED_TITLE) as Id;
     let title = match attributed.is_null() {
         // SAFETY: `-string` is `id (id, SEL)` on an attributed string.
-        false => unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(attributed, objc::sel::get("string"))
-        },
+        false => unsafe { objc::msg_send!(attributed, objc::sel::get("string"); Id) },
         // A button that shows its state by its contents shows the alternate
         // title while on, as a toggle built in Interface Builder does.
         true => match read(buttons(), receiver, slot::ALTERNATE_TITLE) as Id {
@@ -1963,8 +1971,7 @@ unsafe extern "C" fn button_perform_key_equivalent(receiver: Id, _sel: Sel, even
     }
     // SAFETY: `-performClick:` is `void (id, SEL, id)` on every button.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get("performClick:"), receiver);
+        objc::msg_send!(receiver, objc::sel::get("performClick:"), receiver => Id; ());
     }
     1
 }
@@ -2424,10 +2431,7 @@ unsafe extern "C" fn button_set_attributed_alternate_title(receiver: Id, sel: Se
     let string = match value.is_null() {
         true => std::ptr::null_mut(),
         // SAFETY: `-string` is `id (id, SEL)` on an attributed string.
-        false => unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(value, objc::sel::get("string"))
-        },
+        false => unsafe { objc::msg_send!(value, objc::sel::get("string"); Id) },
     };
     // SAFETY: the receiver is a button and the argument an NSString or nil.
     unsafe { button_set_alternate_title(receiver, objc::sel::get("setAlternateTitle:"), string) };
@@ -2934,6 +2938,7 @@ pub(crate) fn install() {
         "setUsesSingleLineMode:" => crate::props::set_bool, c"v20@0:8c16";
         "baseWritingDirection" => control_base_writing_direction, c"q16@0:8";
         "setBaseWritingDirection:" => control_set_base_writing_direction, c"v24@0:8q16";
+        "setUserInterfaceLayoutDirection:" => control_set_layout_direction, c"v24@0:8q16";
         // Kept only: no tool tip shows a truncated title.
         "allowsExpansionToolTips" => crate::props::get_bool, c"c16@0:8";
         "setAllowsExpansionToolTips:" => crate::props::set_bool, c"v20@0:8c16";

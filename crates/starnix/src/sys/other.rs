@@ -136,7 +136,11 @@ pub fn peer(fd: RawFd) -> Option<Peer> {
     let (mut uid, mut gid) = (0, 0);
     // SAFETY: two writable ids.
     let rc = unsafe { libc::getpeereid(fd, &mut uid, &mut gid) };
-    (rc == 0).then_some(Peer { pid: None, uid })
+    (rc == 0).then_some(Peer {
+        pid: None,
+        uid,
+        gid,
+    })
 }
 
 pub fn in_use(_pid: i32) -> Option<crate::process::InUse> {
@@ -153,6 +157,10 @@ pub fn fd_target(fd: RawFd) -> Option<PathBuf> {
 
 pub fn folds_case(_directory: &std::ffi::CStr) -> bool {
     false
+}
+
+pub fn reserve(_: RawFd, _: libc::off_t, _: libc::off_t) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 pub fn errno_location() -> *mut libc::c_int {
