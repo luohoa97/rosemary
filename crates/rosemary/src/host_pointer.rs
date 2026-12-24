@@ -149,6 +149,21 @@ fn unlock(window: sdl3::Window, at: (f32, f32), reason: &'static str) {
 /// let a lock go with a window that went, and hand the deltas to SDL.
 pub fn pump(display: Option<*mut c_void>, targets: Vec<Target>) {
     let _commits = sdl3::compositor::guard();
+    let stale = bridge(|b| {
+        let stale = matches!(&b.state, State::Ready(capture) if capture.is_stale());
+        if stale {
+            // Tried again at once below: a mouse that was back before this
+            // pump has a new pointer already.
+            b.state = State::Retry(false);
+            b.locked_for = None;
+        }
+        stale
+    });
+    if stale {
+        // Nothing is locked any more. Left believing it is, a window's next
+        // request would be taken as already met.
+        sdl3::hosted_pointer::release_all("mouse disconnected");
+    }
     let gone = bridge(|b| {
         if let State::Unavailable(since, said) = &mut b.state {
             *since += 1;
