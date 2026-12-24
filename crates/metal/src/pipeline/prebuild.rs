@@ -105,9 +105,6 @@ pub(crate) struct Store {
 struct State {
     known: HashSet<Id>,
     length: u64,
-    /// Shaders by address: an artifact is borrowed from its library for the
-    /// life of the process, and a game makes many states from each.
-    shaders: HashMap<usize, Id>,
     failed: bool,
 }
 
@@ -140,7 +137,6 @@ impl Store {
             state: Mutex::new(State {
                 known,
                 length,
-                shaders: HashMap::new(),
                 failed: foreign,
             }),
         }
@@ -149,8 +145,8 @@ impl Store {
     /// Keep a render pipeline state, returning its name for variants.
     pub(crate) fn render(
         &self,
-        vertex: &'static EntryArtifact,
-        fragment: &'static EntryArtifact,
+        vertex: &EntryArtifact,
+        fragment: &EntryArtifact,
         descriptor: &RenderPipelineDescriptor,
         layouts: &[VertexLayout; VERTEX_SLOTS],
         attributes: &[VertexAttribute; VERTEX_SLOTS],
@@ -168,7 +164,7 @@ impl Store {
         id
     }
 
-    pub(crate) fn compute(&self, entry: &'static EntryArtifact) -> Id {
+    pub(crate) fn compute(&self, entry: &EntryArtifact) -> Id {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         let shader = state.shader(entry, &mut out);
@@ -198,15 +194,11 @@ impl Store {
 }
 
 impl State {
-    fn shader(&mut self, entry: &'static EntryArtifact, out: &mut Vec<u8>) -> Id {
-        let address = entry as *const EntryArtifact as usize;
-        if let Some(id) = self.shaders.get(&address) {
-            return *id;
-        }
+    /// Named by content every time: a freed library's address is reused, and a
+    /// state kept under another shader's name crashes the driver on replay.
+    fn shader(&mut self, entry: &EntryArtifact, out: &mut Vec<u8>) -> Id {
         let payload = metal_translate::cache::encode_entry(entry);
-        let id = self.add(TAG_SHADER, &payload, out);
-        self.shaders.insert(address, id);
-        id
+        self.add(TAG_SHADER, &payload, out)
     }
 
     /// Queue a record in `out` unless it is already kept.
@@ -701,6 +693,36 @@ mod tests {
         // A reopened store knows what the file holds and does not write it again.
         let reopened = Store::open(&path);
         assert_eq!(reopened.state.lock().expect("state").known.len(), 2);
+        let _ = std::fs::remove_dir_all(path.parent().expect("a directory"));
+    }
+
+    #[test]
+    fn a_shader_at_a_reused_address_is_kept_under_its_own_name() {
+        let path = scratch("reused");
+        let store = Store::open(&path);
+        let mut entry = EntryArtifact {
+            name: "first".to_owned(),
+            stage: metal_translate::ir::Stage::Kernel,
+            words: vec![1, 2, 3],
+            resources: Vec::new(),
+            required: metal_translate::RequiredFeatures {
+                capabilities: Vec::new(),
+                extensions: Vec::new(),
+            },
+            vertex_inputs: Vec::new(),
+            varyings: Vec::new(),
+        };
+        let first = store.compute(&entry);
+        entry.words = vec![4, 5, 6];
+        let second = store.compute(&entry);
+        assert_ne!(first, second);
+        let file = std::fs::read(&path).expect("the file");
+        let kept = records(&file)
+            .filter(|(tag, _)| *tag == TAG_SHADER)
+            .filter_map(|(_, payload)| metal_translate::cache::decode_entry(payload))
+            .collect::<Vec<_>>();
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[1], entry);
         let _ = std::fs::remove_dir_all(path.parent().expect("a directory"));
     }
 
