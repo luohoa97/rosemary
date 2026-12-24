@@ -395,6 +395,8 @@ impl RenderPipeline {
         layouts_in: &[VertexLayout; VERTEX_SLOTS],
         attributes_in: &[VertexAttribute; VERTEX_SLOTS],
     ) -> Result<Self, String> {
+        super::expect_stage(vertex, Stage::Vertex)?;
+        super::expect_stage(fragment, Stage::Fragment)?;
         let samples = gpu::sample_count(descriptor.sample_count).ok_or_else(|| {
             format!(
                 "render pipeline has invalid Metal sample count {}",

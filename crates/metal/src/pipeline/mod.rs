@@ -182,6 +182,18 @@ fn stage_flags(stage: Stage) -> vk::ShaderStageFlags {
     }
 }
 
+/// Refuse a shader of another stage: a driver may crash on one rather than
+/// fail, and a replayed file would then crash every launch.
+fn expect_stage(entry: &EntryArtifact, stage: Stage) -> Result<(), String> {
+    match entry.stage == stage {
+        true => Ok(()),
+        false => Err(format!(
+            "entry point {} is a {:?} function where a {stage:?} one is needed",
+            entry.name, entry.stage
+        )),
+    }
+}
+
 /// Build the four descriptor-set layouts and the pipeline layout for the
 /// resources of one or two entry points.
 pub(crate) fn layouts_for(gpu: &Gpu, resources: &[&[ResourceBinding]]) -> Result<Layouts, String> {
@@ -640,6 +652,24 @@ mod tests {
             inline_sampler: None,
             argument_offset: None,
         }
+    }
+
+    #[test]
+    fn a_shader_of_another_stage_is_refused() {
+        let entry = metal_translate::EntryArtifact {
+            name: "blur".to_owned(),
+            stage: Stage::Kernel,
+            words: Vec::new(),
+            resources: Vec::new(),
+            required: metal_translate::RequiredFeatures {
+                capabilities: Vec::new(),
+                extensions: Vec::new(),
+            },
+            vertex_inputs: Vec::new(),
+            varyings: Vec::new(),
+        };
+        assert!(super::expect_stage(&entry, Stage::Kernel).is_ok());
+        assert!(super::expect_stage(&entry, Stage::Vertex).is_err());
     }
 
     #[test]
