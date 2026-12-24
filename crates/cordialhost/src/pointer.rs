@@ -23,6 +23,7 @@
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::dl::{self, Ptr};
@@ -405,6 +406,9 @@ const LOCK_POINTER: u32 = 1;
 /// destroying the object, not the compositor happening to.
 const LIFETIME_PERSISTENT: u32 = 2;
 const LOCKED_POINTER_DESTROY: u32 = 0;
+/// `destroy` on the constraints manager, the relative-pointer manager and the
+/// relative pointer alike.
+const DESTROY: u32 = 0;
 const LOCKED_POINTER_SET_CURSOR_POSITION_HINT: u32 = 1;
 const GET_RELATIVE_POINTER: u32 = 1;
 
@@ -428,6 +432,7 @@ struct Client {
     gdk_display_get_default_seat: unsafe extern "C" fn(Ptr) -> Ptr,
     gdk_seat_get_pointer: unsafe extern "C" fn(Ptr) -> Ptr,
     gdk_wayland_device_get_wl_pointer: unsafe extern "C" fn(Ptr) -> Ptr,
+    g_signal_connect_data: unsafe extern "C" fn(Ptr, *const c_char, Ptr, Ptr, Ptr, c_int) -> u64,
 }
 
 // SAFETY: function pointers and the address of libwayland's static.
@@ -469,6 +474,7 @@ fn client() -> Result<&'static Client, &'static str> {
                     gtk,
                     gdk_wayland_device_get_wl_pointer
                 ),
+                g_signal_connect_data: function!(gtk, g_signal_connect_data),
             })
         })
         .as_ref()
@@ -567,12 +573,74 @@ fn to_fixed(v: f32) -> i32 {
     (v * 256.0).round() as i32
 }
 
+/// GDK's default seat and the `wl_pointer` it has now, either null.
+///
+/// # Safety
+///
+/// On GTK's thread.
+unsafe fn gdk_pointer(client: &Client) -> (Ptr, Ptr) {
+    // SAFETY: GDK's entry points on GTK's thread; null-checked.
+    unsafe {
+        let gdk = (client.gdk_display_get_default)();
+        let seat = match gdk.is_null() {
+            true => std::ptr::null_mut(),
+            false => (client.gdk_display_get_default_seat)(gdk),
+        };
+        (seat, seat_pointer(client, seat))
+    }
+}
+
+/// The `wl_pointer` GDK has for `seat` now, or null.
+///
+/// # Safety
+///
+/// On GTK's thread, with `seat` null or live.
+unsafe fn seat_pointer(client: &Client, seat: Ptr) -> Ptr {
+    if seat.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: the caller's contract; null-checked.
+    unsafe {
+        let device = (client.gdk_seat_get_pointer)(seat);
+        match device.is_null() {
+            true => device,
+            false => (client.gdk_wayland_device_get_wl_pointer)(device),
+        }
+    }
+}
+
+/// Whether GDK has let go of the pointer the capture was made for. A flag set
+/// as it happens, because looking later is not enough: the replacement can be
+/// allocated where the old one was and compare equal to it.
+static POINTER_GONE: AtomicBool = AtomicBool::new(false);
+
+/// `GdkSeat::device-removed`, which GDK emits for a seat's pointer straight
+/// after releasing its `wl_pointer`. It comes for keyboards and touchscreens
+/// too, and those leave the pointer where it was. The seat is asked, not the
+/// device: GDK has taken the device's seat away by now, and looking a pointer
+/// up through it is a null dereference inside GTK.
+unsafe extern "C" fn on_device_removed(seat: Ptr, _device: Ptr, _data: Ptr) {
+    // SAFETY: the live seat the signal is emitted on, on GTK's thread.
+    if let Ok(client) = client()
+        && unsafe { seat_pointer(client, seat) }.is_null()
+    {
+        POINTER_GONE.store(true, Ordering::Relaxed);
+        trace!("GDK released its wl_pointer: the seat has no mouse");
+    }
+}
+
 /// GDK's pointer, the constraints manager and a relative pointer for it.
+///
+/// Good for as long as GDK keeps that pointer. It releases it when the seat
+/// loses its last mouse and makes another when one returns, so a holder asks
+/// [`PointerCapture::is_stale`] and replaces a stale one.
 pub struct PointerCapture {
     client: &'static Client,
     display: Ptr,
     constraints: Ptr,
+    /// GDK's, borrowed: not to be used, nor passed in a request, once stale.
     pointer: Ptr,
+    relative: Ptr,
     /// The live lock and the surface it is on, or null.
     lock: Ptr,
     surface: Ptr,
@@ -590,25 +658,27 @@ impl PointerCapture {
     /// thread.
     pub unsafe fn new(display: Ptr) -> Result<Self, String> {
         let client = client()?;
-        // SAFETY: GDK's entry points on GTK's thread; null-checked.
-        let pointer = unsafe {
-            let gdk = (client.gdk_display_get_default)();
-            let seat = match gdk.is_null() {
-                true => std::ptr::null_mut(),
-                false => (client.gdk_display_get_default_seat)(gdk),
-            };
-            let device = match seat.is_null() {
-                true => std::ptr::null_mut(),
-                false => (client.gdk_seat_get_pointer)(seat),
-            };
-            match device.is_null() {
-                true => std::ptr::null_mut(),
-                false => (client.gdk_wayland_device_get_wl_pointer)(device),
-            }
-        };
+        // SAFETY: GTK's thread, by the caller's contract.
+        let (seat, pointer) = unsafe { gdk_pointer(client) };
         if pointer.is_null() {
             return Err("GDK exposes no wl_pointer for its default seat".into());
         }
+        // The seat outlives its pointers, so one connection serves them all.
+        static WATCHED: AtomicBool = AtomicBool::new(false);
+        if !WATCHED.swap(true, Ordering::Relaxed) {
+            // SAFETY: the live seat, and a handler of the signal's prototype.
+            unsafe {
+                (client.g_signal_connect_data)(
+                    seat,
+                    c"device-removed".as_ptr(),
+                    on_device_removed as *const c_void as Ptr,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+        }
+        POINTER_GONE.store(false, Ordering::Relaxed);
         // SAFETY: a private queue for the registry walk, as `Subsurface::new`
         // does, so GDK's handlers are not run from here.
         unsafe {
@@ -668,8 +738,8 @@ impl PointerCapture {
             if constraints.is_null() || manager.is_null() {
                 return Err("binding the pointer protocols failed".into());
             }
-            // Kept for the life of the process: it is per pointer, not per
-            // lock, and reports nothing the machine does not gate.
+            // Kept as long as the capture: it is per pointer, not per lock,
+            // and reports nothing the machine does not gate.
             let relative = (client.wl_proxy_marshal_flags)(
                 manager,
                 GET_RELATIVE_POINTER,
@@ -679,7 +749,9 @@ impl PointerCapture {
                 std::ptr::null_mut::<c_void>(),
                 pointer,
             );
+            destroy(client, manager);
             if relative.is_null() {
+                destroy(client, constraints);
                 return Err("zwp_relative_pointer_manager_v1.get_relative_pointer failed".into());
             }
             (client.wl_proxy_add_listener)(
@@ -707,17 +779,33 @@ impl PointerCapture {
                 display,
                 constraints,
                 pointer,
+                relative,
                 lock: std::ptr::null_mut(),
                 surface: std::ptr::null_mut(),
             })
         }
     }
 
+    /// Whether GDK no longer has the pointer this was made for. Nothing more
+    /// can be locked with it: drop it and make another.
+    pub fn is_stale(&self) -> bool {
+        // SAFETY: GTK's thread, as `new` requires of the capture's owner. The
+        // comparison is for a seat replaced whole, which says nothing on the
+        // old one.
+        POINTER_GONE.load(Ordering::Relaxed)
+            || unsafe { gdk_pointer(self.client) }.1 != self.pointer
+    }
+
     /// Lock GDK's pointer on `surface`, a live `wl_surface` on this
-    /// connection. Nothing when a lock is already held.
+    /// connection. Nothing when a lock is already held, or when the pointer
+    /// has gone: naming it in a request would end the connection.
     ///
     /// The caller holds `sdl3::compositor::guard()`.
     pub fn lock(&mut self, surface: Ptr, why: &str) {
+        if self.is_stale() {
+            trace!("lock requested ({why}): GDK's pointer has gone");
+            return;
+        }
         if !machine(|m| m.request(Instant::now())) {
             trace!(
                 "lock requested ({why}): already held, phase {:?}",
@@ -854,6 +942,36 @@ impl PointerCapture {
     /// Whether a lock object exists.
     pub fn held(&self) -> bool {
         !self.lock.is_null()
+    }
+}
+
+impl Drop for PointerCapture {
+    fn drop(&mut self) {
+        self.abandon("capture dropped");
+        // SAFETY: this capture's own proxies, live until here. Neither
+        // request names the pointer, which may be gone.
+        unsafe {
+            destroy(self.client, self.relative);
+            destroy(self.client, self.constraints);
+            (self.client.wl_display_flush)(self.display);
+        }
+    }
+}
+
+/// # Safety
+///
+/// `proxy` must be a live version 1 object whose request 0 is `destroy`, and
+/// is not to be used again.
+unsafe fn destroy(client: &Client, proxy: Ptr) {
+    // SAFETY: the caller's contract; `destroy` takes no arguments.
+    unsafe {
+        (client.wl_proxy_marshal_flags)(
+            proxy,
+            DESTROY,
+            std::ptr::null(),
+            1,
+            WL_MARSHAL_FLAG_DESTROY,
+        );
     }
 }
 
