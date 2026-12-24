@@ -2769,6 +2769,10 @@ pub(crate) fn autosave_frame(receiver: Id) {
     if name.is_null() || window.sdl.is_null() || window.fullscreen != 0 || window.restoring_frame {
         return;
     }
+    // The host's size, not the program's, and new on every step of a resize.
+    if crate::embed::hosts(window.sdl) {
+        return;
+    }
     // These modes report temporary host geometry. Zoom changes the saved frame.
     let temporary = sdl3::video::flags::FULLSCREEN | sdl3::video::flags::MINIMIZED;
     if sdl3::video::window_flags(window.sdl) & temporary == 0 {
@@ -4836,7 +4840,9 @@ fn rebase_saved_frame(frame: &mut NSRect, saved_screen: NSRect) {
 
 fn restore_frame(receiver: Id, key: &str, force: bool) -> bool {
     let window = window_of(receiver);
-    if window.sdl.is_null() {
+    // A host stops asking for its size once it has been given it, so a frame
+    // restored after that would leave the game at the wrong one.
+    if window.sdl.is_null() || crate::embed::hosts(window.sdl) {
         return false;
     }
     let Some(Value::String(text)) = preferences::value(&preferences::current_application(), key)
