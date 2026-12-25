@@ -895,6 +895,29 @@ impl PointerCapture {
         self.surface = std::ptr::null_mut();
     }
 
+    /// Move a locked cursor to `at` (surface-local to the locked surface). The
+    /// protocol moves a cursor only as a lock goes, so this lets the lock go
+    /// with the point as its hint and takes another in the same batch.
+    ///
+    /// The caller holds `sdl3::compositor::guard()`.
+    pub fn place(&mut self, at: (f32, f32), why: &str) {
+        let surface = self.surface;
+        if self.lock.is_null() || self.is_stale() {
+            return;
+        }
+        self.unlock(Some(at), why);
+        self.lock(surface, why);
+        if self.held() {
+            // KWin takes the new lock with the surface's next commit. Left to
+            // GTK's next frame, a moving hand carries the cursor off first.
+            // SAFETY: the surface the old lock was on, live as `unlock` needed.
+            unsafe {
+                self.commit_surface();
+                (self.client.wl_display_flush)(self.display);
+            }
+        }
+    }
+
     /// Destroy the lock of a surface that is already gone, as with its window:
     /// nothing is committed to it, and there is nowhere to hint the cursor.
     pub fn abandon(&mut self, why: &str) {
