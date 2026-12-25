@@ -32,6 +32,8 @@ pub struct Capture {
     pub lock: fn(Window, (f32, f32)),
     /// Destroy the lock, putting the cursor at `at` in window coordinates.
     pub unlock: fn(Window, (f32, f32), &'static str),
+    /// Move the locked cursor to `at` in window coordinates, still locked.
+    pub place: fn(Window, (f32, f32)),
     /// Whether the compositor has confirmed the lock.
     pub confirmed: fn() -> bool,
 }
@@ -79,6 +81,12 @@ struct Entry {
     /// Where the game's cursor is, in window coordinates: the lock's point,
     /// kept up by warps, and where the cursor is hinted on release.
     at: (f32, f32),
+    /// Where the lock really holds the cursor, or `None` when it engaged
+    /// wherever the pointer came back onto the window.
+    placed: Option<(f32, f32)>,
+    /// Where [`Machine::place`] just put the cursor. SDL may report that as
+    /// motion, whose delta is the game's own warp and not the player's hand.
+    echo: Option<(f32, f32)>,
     /// The capture began with the right button down: a camera drag, which
     /// ends with the button rather than with the cursor being associated.
     by_right_drag: bool,
@@ -116,6 +124,8 @@ impl Machine {
                     wanted: false,
                     held: false,
                     at: (0.0, 0.0),
+                    placed: None,
+                    echo: None,
                     by_right_drag: false,
                     // A hosted window's focus and enter events are the host's
                     // and may predate this entry: assume the good case until
@@ -152,6 +162,8 @@ impl Machine {
             }
             (false, true) => {
                 entry.held = false;
+                entry.placed = None;
+                entry.echo = None;
                 entry.resync = true;
                 Some(Action::Unlock {
                     window: entry.window,
@@ -169,6 +181,7 @@ impl Machine {
         if !entry.wanted {
             entry.wanted = true;
             entry.at = at;
+            entry.placed = Some(at);
             entry.by_right_drag = buttons & RIGHT_MASK != 0;
         }
         Self::reconcile(entry, "")
@@ -186,8 +199,8 @@ impl Machine {
     }
 
     /// A warp to `at`. True when it is the host's to absorb: while captured
-    /// the cursor is held by the lock and only the release hint moves it, and
-    /// just after a release the hint already put it there.
+    /// the cursor is held by the lock, and [`Machine::place`] moves it there,
+    /// and just after a release the hint already put it there.
     pub fn warp(&mut self, window: usize, at: (f32, f32)) -> bool {
         let Some(entry) = self.windows.iter_mut().find(|e| e.window == window) else {
             return false;
@@ -197,6 +210,33 @@ impl Machine {
             return true;
         }
         entry.resync
+    }
+
+    /// The window whose locked cursor is not where the game warped it, and
+    /// that point: Roblox disassociates the cursor and then warps it to the
+    /// middle for first person and shift lock, and leaves it on screen there
+    /// (Cordial #413). Only for a lock the compositor has `confirmed`, since
+    /// a lock that is not active moves no cursor, and once for each point.
+    pub fn place(&mut self, confirmed: bool) -> Option<(usize, (f32, f32))> {
+        let entry = self.windows.iter_mut().find(|e| confirmed && e.held)?;
+        if entry
+            .placed
+            .is_some_and(|placed| same_point(placed, entry.at))
+        {
+            return None;
+        }
+        entry.placed = Some(entry.at);
+        entry.echo = Some(entry.at);
+        Some((entry.window, entry.at))
+    }
+
+    /// Whether SDL's motion to `(x, y)` is only the report of a
+    /// [`Machine::place`], once for each.
+    pub fn take_echo(&mut self, id: u32, x: f32, y: f32) -> bool {
+        self.by_id(id)
+            .echo
+            .take_if(|echo| same_point(*echo, (x, y)))
+            .is_some()
     }
 
     pub fn focus(&mut self, id: u32, gained: bool) -> Option<Action> {
@@ -275,6 +315,11 @@ impl Machine {
     pub fn forget(&mut self, window: usize) {
         self.windows.retain(|e| e.window != window);
     }
+}
+
+/// Within half a pixel: the compositor's points are fixed-point.
+fn same_point(a: (f32, f32), b: (f32, f32)) -> bool {
+    (a.0 - b.0).abs() < 0.5 && (a.1 - b.1).abs() < 0.5
 }
 
 static MACHINE: Mutex<Machine> = Mutex::new(Machine::new());
@@ -393,9 +438,37 @@ pub(crate) fn observe(kind: u32, id: u32, event: &crate::video::Event) {
     run(capture, action);
 }
 
+/// Whether `event` only reports [`place`] moving the locked cursor. The game
+/// is not to see it: it knows its own warp, and the delta would turn the
+/// camera by the cursor's distance from the middle.
+pub(crate) fn is_echo(event: &crate::video::Event) -> bool {
+    match *event {
+        crate::video::Event::MouseMotion { window, x, y, .. } if CAPTURE.get().is_some() => {
+            machine(|m| m.take_echo(window, x, y))
+        }
+        _ => false,
+    }
+}
+
 /// `SDL_EVENT_WINDOW_SHOWN` and `SDL_EVENT_WINDOW_HIDDEN`.
 pub(crate) const WINDOW_SHOWN: u32 = 0x202;
 pub(crate) const WINDOW_HIDDEN: u32 = 0x203;
+
+/// Bring a locked cursor to where the game last warped it. Once per pump, so
+/// a game that warps many times in one frame moves it once.
+pub fn place() {
+    let Some(capture) = CAPTURE.get() else {
+        return;
+    };
+    let confirmed = (capture.confirmed)();
+    if let Some((window, at)) = machine(|m| m.place(confirmed)) {
+        trace(format_args!(
+            "locked cursor moved to {at:?} for window_id={}",
+            crate::video::window_id(window as Window)
+        ));
+        (capture.place)(window as Window, at);
+    }
+}
 
 /// Hand the host's relative motion to the captured window, as SDL's relative
 /// mode would: a motion event at the game's cursor point carrying the deltas.
@@ -483,6 +556,38 @@ mod tests {
             !m.warp(W, (1.0, 1.0)),
             "after the resync warps are SDL's again"
         );
+    }
+
+    /// Shift lock and first person: disassociated off-centre, then warped to
+    /// the middle, every frame.
+    #[test]
+    fn a_warp_under_the_lock_moves_the_cursor_once() {
+        let mut m = Machine::new();
+        m.want(W, ID, (100.0, 50.0), 0);
+        assert_eq!(m.place(true), None, "locked where it already is");
+        m.warp(W, (400.0, 300.0));
+        assert_eq!(m.place(false), None, "no lock is active yet to carry it");
+        assert_eq!(m.place(true), Some((W, (400.0, 300.0))));
+        m.warp(W, (400.0, 300.0));
+        assert_eq!(m.place(true), None, "a repeated warp locks nothing again");
+        // SDL reports the move once; the hand's own motion is not eaten.
+        assert!(!m.take_echo(ID, 390.0, 300.0));
+        assert!(m.take_echo(ID, 400.0, 300.0));
+        assert!(!m.take_echo(ID, 400.0, 300.0));
+        assert_eq!(
+            m.unwant(W, ID, "cursor associated"),
+            unlock((400.0, 300.0), "cursor associated")
+        );
+        assert_eq!(m.place(true), None, "nothing is held");
+    }
+
+    #[test]
+    fn a_lock_taken_as_the_pointer_comes_back_is_brought_to_its_point() {
+        let mut m = Machine::new();
+        m.want(W, ID, (100.0, 50.0), 0);
+        m.crossing(ID, false, false);
+        m.crossing(ID, true, false);
+        assert_eq!(m.place(true), Some((W, (100.0, 50.0))));
     }
 
     #[test]

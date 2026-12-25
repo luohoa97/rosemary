@@ -2398,6 +2398,13 @@ pub mod video {
                     &event,
                 );
             }
+            if matches!(event, Event::MouseMotion { .. }) {
+                // SAFETY: SDL tagged it as mouse motion.
+                let pushed = unsafe { decode::<MouseMotionEvent>(&raw) }.which == HOST_MOUSE;
+                if !pushed && crate::hosted_pointer::is_echo(&event) {
+                    continue;
+                }
+            }
             // An event about the desktop's host window is read back above as
             // the events it made for the windows on it.
             if let Some(event) = crate::desktop::route(event) {
@@ -2724,6 +2731,11 @@ pub mod video {
         queued
     }
 
+    /// The mouse [`push_mouse_motion`] names, which SDL gives no device: its
+    /// deltas are the player's hand even where they arrive at a point the
+    /// cursor was just moved to.
+    const HOST_MOUSE: u32 = 0x524f_5345;
+
     /// Queue a relative-mode motion for `window`: the deltas a host captured,
     /// at the cursor point `at`, with `buttons` SDL's held-button mask. Pushed
     /// events do not move SDL's own idea of the pointer, which is what lets
@@ -2737,7 +2749,7 @@ pub mod video {
             reserved: 0,
             timestamp: 0,
             window: window_id(window),
-            which: 0,
+            which: HOST_MOUSE,
             state: buttons,
             x: at.0,
             y: at.1,
