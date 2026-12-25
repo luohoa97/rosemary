@@ -99,6 +99,7 @@ pub fn install() {
         hosts,
         lock,
         unlock,
+        place,
         confirmed: cordialhost::pointer::confirmed,
     });
 }
@@ -142,6 +143,20 @@ fn unlock(window: sdl3::Window, at: (f32, f32), reason: &'static str) {
             }
         }
         b.locked_for = None;
+    });
+}
+
+fn place(window: sdl3::Window, at: (f32, f32)) {
+    let _commits = sdl3::compositor::guard();
+    bridge(|b| {
+        let target = b
+            .targets
+            .iter()
+            .find(|t| t.window == window as usize)
+            .copied();
+        if let (State::Ready(capture), Some(target)) = (&mut b.state, target) {
+            capture.place(target.hint(at), "the game moved its cursor");
+        }
     });
 }
 
@@ -211,6 +226,7 @@ pub fn pump(display: Option<*mut c_void>, targets: Vec<Target>) {
         sdl3::hosted_pointer::forget(window as sdl3::Window);
     }
     cordialhost::pointer::tick();
+    sdl3::hosted_pointer::place();
     if let Some((dx, dy)) = cordialhost::pointer::take_motion() {
         sdl3::hosted_pointer::deliver(dx, dy);
     }
